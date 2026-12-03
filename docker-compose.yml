@@ -1,0 +1,28 @@
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    command: ["mongod", "--bind_ip_all"]
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ ping: 1 }).ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  orion:
+    image: telefonicaiot/fiware-orion:4.7.0
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    command: ["-dbURI", "mongodb://mongo:27017"]
+    ports:
+      - "127.0.0.1:1026:1026"
+    tmpfs:
+      - /tmp
+
+volumes:
+  mongo_data:

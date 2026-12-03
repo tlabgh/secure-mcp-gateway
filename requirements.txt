@@ -1,0 +1,4 @@
+# Python 3.11+; MCP Python SDK v2 (khong tron code v1 va v2)
+traci>=1.28,<2
+requests>=2.31,<3
+mcp>=2,<3

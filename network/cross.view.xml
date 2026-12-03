@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<viewsettings>
+    <scheme name="J1 Downtown">
+        <background backgroundColor="204,207,197" showGrid="0"/>
+        <edges laneEdgeMode="0" laneShowBorders="1" showLinkDecals="1">
+            <colorScheme name="uniform">
+                <entry name="road" color="26,31,35"/>
+            </colorScheme>
+        </edges>
+        <junctions junctionMode="0" drawShape="1" showLane2Lane="0">
+            <colorScheme name="uniform">
+                <entry color="26,31,35"/>
+            </colorScheme>
+        </junctions>
+        <vehicles vehicleMode="0" vehicleQuality="2" showBlinker="1"/>
+        <polys polyName_show="0" polyType_show="0"/>
+    </scheme>
+    <!-- J1 is at (200, 200) after netconvert applies the network offset. -->
+    <viewport x="200" y="200" zoom="1400" angle="-24"/>
+</viewsettings>

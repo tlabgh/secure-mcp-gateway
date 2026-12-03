@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<routes>
+    <vTypeDistribution id="mixed_traffic">
+        <vType id="car"
+            vClass="passenger"
+            guiShape="passenger/sedan"
+            color="0,102,204"
+            accel="2.6"
+            decel="4.5"
+            sigma="0.5"
+            length="4.5"
+            width="1.8"
+            maxSpeed="13.9" />
+
+        <vType id="motorbike"
+            vClass="motorcycle"
+            guiShape="motorcycle"
+            color="255,140,0"
+            accel="3.0"
+            decel="4.5"
+            sigma="0.5"
+            length="2.2"
+            width="0.8"
+            maxSpeed="12.5" />
+
+        <vType id="bus"
+            vClass="bus"
+            guiShape="bus"
+            color="255,215,0"
+            accel="1.5"
+            decel="4.0"
+            sigma="0.5"
+            length="10.0"
+            width="2.5"
+            maxSpeed="11.1" />
+
+        <vType id="truck"
+            vClass="truck"
+            guiShape="truck"
+            color="160,160,160"
+            accel="1.2"
+            decel="4.0"
+            sigma="0.5"
+            length="8.0"
+            width="2.4"
+            maxSpeed="11.1" />
+    </vTypeDistribution>
+
+    <flow id="north_to_south" type="mixed_traffic" begin="0" end="3600" probability="0.20" from="N_in" to="S_out" departLane="best" />
+    <flow id="south_to_north" type="mixed_traffic" begin="0" end="3600" probability="0.16" from="S_in" to="N_out" departLane="best" />
+    <flow id="east_to_west" type="mixed_traffic" begin="0" end="3600" probability="0.20" from="E_in" to="W_out" departLane="best" />
+    <flow id="west_to_east" type="mixed_traffic" begin="0" end="3600" probability="0.17" from="W_in" to="E_out" departLane="best" />
+    <flow id="north_to_south_car"
+      type="car"
+      begin="0"
+      end="1200"
+      probability="0.18"
+      from="N_in"
+      to="S_out"
+      departLane="best" />
+
+    <flow id="south_to_north_motorbike"
+        type="motorbike"
+        begin="0"
+        end="1200"
+        probability="0.10"
+        from="S_in"
+        to="N_out"
+        departLane="best" />
+
+    <flow id="east_to_west_car"
+        type="car"
+        begin="0"
+        end="1200"
+        probability="0.16"
+        from="E_in"
+        to="W_out"
+        departLane="best" />
+
+    <flow id="west_to_east_motorbike"
+        type="motorbike"
+        begin="0"
+        end="1200"
+        probability="0.10"
+        from="W_in"
+        to="E_out"
+        departLane="best" />
+
+    <flow id="east_to_west_bus"
+        type="bus"
+        begin="0"
+        end="1200"
+        probability="0.02"
+        from="E_in"
+        to="W_out"
+        departLane="best" />
+
+    <flow id="west_to_east_truck"
+        type="truck"
+        begin="0"
+        end="1200"
+        probability="0.03"
+        from="W_in"
+        to="E_out"
+        departLane="best" />
+</routes>

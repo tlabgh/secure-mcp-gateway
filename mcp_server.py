@@ -1,0 +1,111 @@
+"""MCP v2 server: 3 tools voi giao thuc stdio (KHONG dung stdout de print log)."""
+from __future__ import annotations
+from datetime import datetime, timezone
+import time
+import uuid
+import requests
+from mcp.server import MCPServer
+from fiware_api import Orion, TRAFFIC_ID, COMMAND_TYPE, attr, values
+
+mcp = MCPServer("SUMO FIWARE MCP Demo")
+
+
+def traffic_context() -> dict:
+    d = values(Orion().get(TRAFFIC_ID))
+    try:
+        updated = datetime.fromisoformat(d["updatedAt"].replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - updated).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        age = float("inf")
+    d["dataAgeSeconds"] = round(age, 1) if age != float("inf") else None
+    # vi run_demo co the da dung nhung Orion van luu so lieu cu
+    d["simulationLikelyActive"] = (
+        d.get("simulationStatus") == "RUNNING" and 0 <= age <= 10
+    )
+    return d
+
+
+@mcp.tool()
+def get_traffic_status(junction_id: str = "J1") -> dict:
+    """Truy van so xe, so xe dung va toc do trung binh tai nga tu J1 tu FIWARE Orion."""
+    if junction_id != "J1":
+        return {"success": False, "error": "Demo chi co nga tu J1"}
+    try:
+        d = traffic_context()
+        return {"success": True, "junctionId": "J1", "vehicleCount": d.get("vehicleCount"),
+                "haltingVehicles": d.get("haltingVehicles"),
+                "averageSpeedKmH": d.get("averageSpeedKmH"),
+                "simulationSecond": d.get("simulationSecond"),
+                "simulationLikelyActive": d["simulationLikelyActive"],
+                "dataAgeSeconds": d["dataAgeSeconds"]}
+    except requests.RequestException as e:
+        return {"success": False, "error": f"Khong lay duoc du lieu FIWARE: {e}"}
+
+
+@mcp.tool()
+def get_traffic_light_status(junction_id: str = "J1") -> dict:
+    """Truy van trang thai den J1 va so giay con lai cua pha hien tai tu FIWARE Orion."""
+    if junction_id != "J1":
+        return {"success": False, "error": "Demo chi co nga tu J1"}
+    try:
+        d = traffic_context()
+        return {"success": True, "junctionId": "J1",
+                "trafficLightState": d.get("trafficLightState"),
+                "phaseRemainingSeconds": d.get("phaseRemainingSeconds"),
+                "phaseIndex": d.get("phaseIndex"),
+                "simulationSecond": d.get("simulationSecond"),
+                "simulationLikelyActive": d["simulationLikelyActive"]}
+    except requests.RequestException as e:
+        return {"success": False, "error": f"Khong lay duoc trang thai den: {e}"}
+
+
+@mcp.tool()
+def extend_green_time(junction_id: str, extra_seconds: int) -> dict:
+    """Yeu cau keo dai pha xanh dang chay 5..15 giay; ghi lenh vao Orion, TraCI thuc thi."""
+    if junction_id != "J1":
+        return {"success": False, "error": "Demo chi cho phep J1"}
+    if type(extra_seconds) is not int or not (5 <= extra_seconds <= 15):
+        return {"success": False, "error": "extra_seconds phai la so nguyen trong khoang 5..15"}
+    try:
+        d = traffic_context()
+        if not d["simulationLikelyActive"]:
+            return {"success": False, "error": "SUMO khong chay hoac du lieu Orion da cu. Chay run_demo.py --fiware truoc."}
+        run_id = d.get("runId")
+        if not run_id:
+            return {"success": False, "error": "Khong co runId cua phien SUMO"}
+        command_id = f"urn:ngsi-ld:TrafficLightCommand:{uuid.uuid4()}"
+        command = {
+            "id": command_id,
+            "type": COMMAND_TYPE,
+            "junctionId": attr(junction_id),
+            "extraSeconds": attr(extra_seconds),
+            "runId": attr(run_id),
+            "commandStatus": attr("PENDING"),
+            "requestedAt": attr(datetime.now(timezone.utc).isoformat()),
+            "resultMessage": attr("Waiting for simulator"),
+            "beforeRemainingSeconds": attr(-1.0),
+            "afterRemainingSeconds": attr(-1.0),
+            "executedAtSimSecond": attr(-1.0),
+        }
+        orion = Orion()
+        orion.create(command)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            value = values(orion.get(command_id))
+            status = value.get("commandStatus")
+            if status in {"APPLIED", "REJECTED", "FAILED"}:
+                return {"success": status == "APPLIED", "status": status, "commandId": command_id,
+                        "junctionId": junction_id, "extraSeconds": extra_seconds,
+                        "message": value.get("resultMessage"),
+                        "beforeRemainingSeconds": value.get("beforeRemainingSeconds"),
+                        "afterRemainingSeconds": value.get("afterRemainingSeconds"),
+                        "executedAtSimSecond": value.get("executedAtSimSecond")}
+        return {"success": False, "status": "PENDING", "commandId": command_id,
+                "message": "Chua nhan duoc xac nhan trong 12 giay; khong duoc coi la da thuc thi."}
+    except requests.RequestException as e:
+        return {"success": False, "error": f"Loi API FIWARE: {e}"}
+
+
+if __name__ == "__main__":
+    mcp.run()  # stdio: client tu khoi tao server, khong mo public HTTP
