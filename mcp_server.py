@@ -1,13 +1,16 @@
-"""MCP v2 server: 3 tools voi giao thuc stdio (KHONG dung stdout de print log)."""
+"""Authenticated Streamable HTTP gateway for the J1 simulation."""
 from __future__ import annotations
 from datetime import datetime, timezone
 import time
 import uuid
 import requests
 from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+import uvicorn
+from security import BearerGateway, ORIGIN, authorize, signing_key
 from fiware_api import Orion, TRAFFIC_ID, COMMAND_TYPE, attr, values
 
-mcp = MCPServer("SUMO FIWARE MCP Demo")
+mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[authorize])
 
 
 def traffic_context() -> dict:
@@ -107,5 +110,12 @@ def extend_green_time(junction_id: str, extra_seconds: int) -> dict:
         return {"success": False, "error": f"Loi API FIWARE: {e}"}
 
 
+def create_app():
+    transport = TransportSecuritySettings(enable_dns_rebinding_protection=True,
+                                          allowed_hosts=["127.0.0.1:8000"], allowed_origins=[ORIGIN])
+    app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=transport)
+    return BearerGateway(app, signing_key())
+
+
 if __name__ == "__main__":
-    mcp.run()  # stdio: client tu khoi tao server, khong mo public HTTP
+    uvicorn.run(create_app(), host="127.0.0.1", port=8000, proxy_headers=False)
