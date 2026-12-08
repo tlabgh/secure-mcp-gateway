@@ -43,15 +43,17 @@ class GatewayTests(unittest.TestCase):
 
     def token(self, key=None, alg="HS256", omit=None, **changes):
         claims = {"sub": "demo", "iss": ISSUER, "aud": AUDIENCE, "exp": int(time.time()) + 300,
-                  "role": "viewer", **changes}
+                  "role": "viewer", "allowed_junctions": ["J1"],
+                  "max_extend_seconds": 15 if changes.get("role") == "operator" else 0, **changes}
         if omit:
             del claims[omit]
         return jwt.encode(claims, key or self.key, algorithm=alg)
 
-    def call(self, token=None, name="extend_green_time", **headers):
-        args = {"junction_id": "J1"}
-        if name == "extend_green_time":
-            args["extra_seconds"] = 10
+    def call(self, token=None, name="extend_green_time", args=None, **headers):
+        if args is None:
+            args = {"junction_id": "J1"}
+            if name == "extend_green_time":
+                args["extra_seconds"] = 10
         headers = {"Host": "127.0.0.1:8000", "Accept": "application/json, text/event-stream", **headers}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -96,3 +98,64 @@ class GatewayTests(unittest.TestCase):
         result = self.call(self.token(role="operator")).json()["result"]
         self.assertEqual(json.loads(result["content"][0]["text"])["status"], "APPLIED")
         orion.return_value.create.assert_called_once()
+
+    @patch("mcp_server.Orion")
+    def test_invalid_abac_claims(self, orion):
+        for claim in ("allowed_junctions", "max_extend_seconds"):
+            self.assertEqual(self.call(self.token(role="operator", omit=claim)).status_code, 401)
+        for claim, values in {
+            "allowed_junctions": [None, "J1", [True], ["*"], [" J1"], ["J1", "J1"], [["J1"]]],
+            "max_extend_seconds": [None, True, 10.5, "15", 4, 16]
+        }.items():
+            for value in values:
+                with self.subTest(claim=claim, value=value):
+                    token = self.token(role="operator", **{claim: value})
+                    self.assertEqual(self.call(token).status_code, 401)
+        self.assertEqual(self.call(self.token(max_extend_seconds=15)).status_code, 401)
+        orion.assert_not_called()
+
+    @patch("mcp_server.Orion")
+    def test_signature_covers_attributes(self, orion):
+        original = self.token(role="operator", max_extend_seconds=10)
+        changed = self.token(role="operator", max_extend_seconds=15)
+        tampered = changed.rsplit(".", 1)[0] + "." + original.rsplit(".", 1)[1]
+        self.assertEqual(self.call(tampered).status_code, 401)
+        orion.assert_not_called()
+
+    @patch("mcp_server.Orion")
+    def test_denied_junctions(self, orion):
+        for tool in ("get_traffic_status", "get_traffic_light_status", "extend_green_time"):
+            for scope in ([], ["J2"]):
+                result = self.call(self.token(role="operator", allowed_junctions=scope), tool)
+                self.assertEqual(result.json()["error"]["code"], -32004)
+        result = self.call(self.token(), "get_traffic_status", {"junction_id": "J2"})
+        self.assertEqual(result.json()["error"]["code"], -32004)
+        result = self.call(self.token(allowed_junctions=[]), "get_traffic_status", {})
+        self.assertEqual(result.json()["error"]["code"], -32004)
+        orion.assert_not_called()
+
+    @patch("mcp_server.Orion")
+    def test_restricted_operator_block(self, orion):
+        token = self.token(role="operator", max_extend_seconds=10)
+        for seconds in (15, 4, True, 10.0, "10", None):
+            with self.subTest(seconds=seconds):
+                args = {"junction_id": "J1", "extra_seconds": seconds}
+                self.assertEqual(self.call(token, args=args).json()["error"]["code"], -32004)
+        args = {"junction_id": "J1", "extra_seconds": 15, "max_extend_seconds": 15}
+        self.assertEqual(self.call(token, args=args).json()["error"]["code"], -32004)
+        orion.assert_not_called()
+
+    @patch("mcp_server.Orion")
+    def test_operator_at_signed_limit(self, orion):
+        state = {"updatedAt": datetime.now(timezone.utc).isoformat(), "simulationStatus": "RUNNING", "runId": "test"}
+        for limit in (10, 15):
+            with self.subTest(limit=limit):
+                orion.return_value.get.side_effect = [state, {"commandStatus": "REJECTED"}]
+                response = self.call(self.token(role="operator", max_extend_seconds=limit),
+                                     args={"junction_id": "J1", "extra_seconds": limit})
+                # Policy allowed the call; the simulated bridge declined execution.
+                result = json.loads(response.json()["result"]["content"][0]["text"])
+                self.assertEqual(result["status"], "REJECTED")
+                command = orion.return_value.create.call_args.args[0]
+                self.assertEqual(command["extraSeconds"]["value"], limit)
+        self.assertEqual(orion.return_value.create.call_count, 2)

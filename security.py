@@ -3,6 +3,7 @@ import argparse
 from contextvars import ContextVar
 from dataclasses import dataclass
 import os
+import re
 import time
 
 import jwt
@@ -21,6 +22,8 @@ PERMISSIONS = {"viewer": READ_TOOLS, "operator": READ_TOOLS | {"extend_green_tim
 class Identity:
     subject: str
     role: str
+    allowed_junctions: frozenset[str]
+    max_extend_seconds: int
 
 
 identity: ContextVar[Identity | None] = ContextVar("identity", default=None)
@@ -40,7 +43,16 @@ def verify(token, key):
         raise jwt.InvalidTokenError("Invalid identity or expiry")
     if not isinstance(claims["role"], str) or claims["role"] not in PERMISSIONS:
         raise PermissionError
-    return Identity(claims["sub"], claims["role"])
+    junctions = claims.get("allowed_junctions")
+    limit = claims.get("max_extend_seconds")
+    if (not isinstance(junctions, list)
+            or any(not isinstance(j, str) or not re.fullmatch(r"J[1-9][0-9]*", j) for j in junctions)
+            or len(set(junctions)) != len(junctions)):
+        raise jwt.InvalidTokenError("Invalid junction scope")
+    role = claims["role"]
+    if type(limit) is not int or not (limit == 0 if role == "viewer" else 5 <= limit <= 15):
+        raise jwt.InvalidTokenError("Invalid extension limit")
+    return Identity(claims["sub"], role, frozenset(junctions), limit)
 
 
 class BearerGateway:
@@ -78,6 +90,19 @@ class BearerGateway:
             identity.reset(marker)
 
 
+def check_attributes(principal, name, arguments):
+    if not isinstance(arguments, dict) or {"allowed_junctions", "max_extend_seconds", "role"} & arguments.keys():
+        raise MCPError(code=-32004, message="Invalid tool arguments for policy")
+    # Read handlers default to J1. The control handler requires an explicit target.
+    junction = arguments.get("junction_id", "J1" if name in READ_TOOLS else None)
+    if junction != "J1" or junction not in principal.allowed_junctions:
+        raise MCPError(code=-32004, message="Junction outside permitted scope")
+    if name == "extend_green_time":
+        seconds = arguments.get("extra_seconds")
+        if type(seconds) is not int or not 5 <= seconds <= principal.max_extend_seconds:
+            raise MCPError(code=-32004, message="Extension outside permitted range")
+
+
 async def authorize(ctx, call_next):
     """SDK policy hook. The dispatched tool name is checked before its handler."""
     principal = identity.get()
@@ -87,6 +112,7 @@ async def authorize(ctx, call_next):
         name = (ctx.params or {}).get("name")
         if not isinstance(name, str) or name not in PERMISSIONS[principal.role]:
             raise MCPError(code=-32003, message="Tool forbidden")
+        check_attributes(principal, name, ctx.params.get("arguments", {}))
     return await call_next(ctx)
 
 
@@ -94,8 +120,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Local administrator: issue a 15-minute demo token")
     parser.add_argument("--subject", required=True)
     parser.add_argument("--role", required=True, choices=PERMISSIONS)
+    parser.add_argument("--max-extend-seconds", type=int, choices=range(5, 16),
+                        help="Operator limit per command (default: 15)")
+    parser.add_argument("--no-junctions", action="store_true", help="Issue an empty junction scope")
     args = parser.parse_args()
     if not args.subject.strip():
         parser.error("Subject must not be blank")
+    if args.role == "viewer" and args.max_extend_seconds is not None:
+        parser.error("A viewer cannot extend a phase")
+    limit = 0 if args.role == "viewer" else (args.max_extend_seconds or 15)
     print(jwt.encode({"sub": args.subject, "role": args.role, "iss": ISSUER, "aud": AUDIENCE,
-                      "exp": int(time.time()) + 900}, signing_key(), algorithm="HS256"))
+                      "allowed_junctions": [] if args.no_junctions else ["J1"],
+                      "max_extend_seconds": limit, "exp": int(time.time()) + 900}, signing_key(), algorithm="HS256"))

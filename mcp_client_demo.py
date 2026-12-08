@@ -40,6 +40,9 @@ async def main():
             if exc.code == -32003:
                 print("[MCP] BLOCK: role cannot call this tool", file=sys.stderr)
                 return 1
+            if exc.code == -32004:
+                print(f"[MCP] BLOCK (ABAC): {exc.message}", file=sys.stderr)
+                return 1
             raise
         data = getattr(result, "structured_content", None)
         if data is not None:
