@@ -1,12 +1,13 @@
 """SUMO TraCI simulator bridge to FIWARE Orion NGSI-v2.
 
 Chay CHUNG voi MCP Client trong terminal khac; lenh MCP di qua Orion.
-Chua co authentication / Secure Gateway: chi demo local, khong public.
+Bridge authenticates to the local Orion proxy with its own client certificate.
 """
 from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -21,6 +22,8 @@ from fiware_api import Orion, attr, values
 ROOT = Path(__file__).resolve().parent
 NET_DIR = ROOT / "network"
 APPROACH_LANES = ["N_in_0", "S_in_0", "E_in_0", "W_in_0"]
+SIGNAL_COLORS = {"g": (35, 227, 133), "y": (255, 191, 35),
+                 "r": (250, 68, 69), "?": (150, 156, 160)}
 
 
 def find_binary(name: str) -> str:
@@ -50,6 +53,76 @@ def build_network() -> None:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def add_countdowns(tl_id):
+    """Place a display on the right shoulder of each incoming lane at its stop line."""
+    links = traci.trafficlight.getControlledLinks(tl_id)
+    displays = {}
+    for lane in APPROACH_LANES:
+        indices = tuple(i for i, group in enumerate(links) if any(link[0] == lane for link in group))
+        (x0, y0), (x, y) = traci.lane.getShape(lane)[-2:]
+        length = math.hypot(x - x0, y - y0)
+        dx, dy = (x - x0) / length, (y - y0) / length
+        poi = f"{tl_id}.clock.{lane}"
+        traci.poi.add(poi, x + 4.8 * dy - dx, y - 4.8 * dx - dy,
+                      SIGNAL_COLORS["?"], poiType="--", layer=25, width=1.0, height=1.0)
+        displays[poi] = indices
+    return displays
+
+
+def signal_color(state, indices):
+    if not indices or max(indices) >= len(state):
+        return "?"
+    colors = {state[i].lower() for i in indices}
+    return colors.pop() if len(colors) == 1 else "?"
+
+
+def signal_countdown(logic, phase_index, state, remaining, indices):
+    """Return the live color and whole seconds to its change (to green for red)."""
+    color = signal_color(state, indices)
+    if color not in ("r", "y", "g"):
+        return "?", None
+    if logic is None or logic.type != traci.constants.TRAFFICLIGHT_TYPE_STATIC:
+        return color, None
+    phases = logic.phases
+    if not 0 <= phase_index < len(phases) or phases[phase_index].state != state:
+        return color, None
+    seconds = max(0.0, remaining)
+    visited = set()
+    while phase_index not in visited:
+        visited.add(phase_index)
+        successors = phases[phase_index].next
+        if len(successors) > 1:
+            break
+        phase_index = successors[0] if successors else (phase_index + 1) % len(phases)
+        if not 0 <= phase_index < len(phases):
+            break
+        phase = phases[phase_index]
+        next_color = signal_color(phase.state, indices)
+        if next_color not in ("r", "y", "g", "u"):  # u = red + yellow
+            break
+        if color == "r":
+            reached_end = next_color == "g"
+        else:
+            reached_end = next_color != color
+        if reached_end:
+            return color, math.ceil(seconds)
+        seconds += phase.duration
+    return color, None
+
+
+def update_countdowns(tl_id, displays):
+    tls = traci.trafficlight
+    program = tls.getProgram(tl_id)
+    logic = next((p for p in tls.getAllProgramLogics(tl_id) if p.programID == program), None)
+    phase = tls.getPhase(tl_id)
+    state = tls.getRedYellowGreenState(tl_id)
+    remaining = tls.getNextSwitch(tl_id) - traci.simulation.getTime()
+    for poi, indices in displays.items():
+        color, seconds = signal_countdown(logic, phase, state, remaining, indices)
+        traci.poi.setColor(poi, SIGNAL_COLORS[color])
+        traci.poi.setType(poi, "--" if seconds is None else f"{seconds:02d}")
 
 
 def snapshot(tl_id: str, run_id: str, status: str = "RUNNING") -> dict:
@@ -114,7 +187,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SUMO J1 TraCI <-> FIWARE Orion bridge")
     parser.add_argument("--headless", action="store_true", help="Chay SUMO khong giao dien")
     parser.add_argument("--fiware", action="store_true", help="Bat dong bo va nhan lenh Orion")
-    parser.add_argument("--orion", default="http://127.0.0.1:1026")
+    parser.add_argument("--orion", help="HTTPS origin of the local mTLS proxy")
     parser.add_argument("--seconds", type=int, default=1200)
     parser.add_argument("--delay", type=float, default=0.2, help="Thoi gian thuc nghi moi buoc mo phong")
     parser.add_argument("--auto-extend", action="store_true", help="Demo cu: tu tang 10s o giay 15")
@@ -124,18 +197,18 @@ def main() -> None:
     if args.auto_extend and args.fiware:
         parser.error("Khong bat --auto-extend cung voi --fiware; dung MCP de ra lenh")
     build_network()
+    orion = None
     if args.fiware:
         # Fail-fast: neu Orion tat thi thong bao thay vi chay SUMO khong co bridge.
         try:
-            r = requests.get(args.orion.rstrip("/") + "/version", timeout=3)
-            r.raise_for_status()
-        except requests.RequestException as exc:
-            parser.error(f"Orion chua hoat dong tai {args.orion}: {exc}")
+            orion = Orion(args.orion, service="bridge")
+            orion.version()
+        except (OSError, ValueError) as exc:
+            parser.error(f"Khong ket noi duoc toi Orion qua mTLS: {exc}")
 
     cmd = [find_binary("sumo" if args.headless else "sumo-gui"),
            "-c", str(NET_DIR / "cross.sumocfg"), "--start", "--seed", "42"]
     run_id = str(uuid.uuid4())
-    orion = Orion(args.orion) if args.fiware else None
     started = False
     tl_id = None
     auto_used = False
@@ -146,6 +219,9 @@ def main() -> None:
         if not lights:
             raise RuntimeError("Mang giao thong khong co traffic light")
         tl_id = lights[0]
+        displays = {} if args.headless else add_countdowns(tl_id)
+        if displays:
+            update_countdowns(tl_id, displays)
         print(f"[INFO] Traffic light ID={tl_id}, runId={run_id}", flush=True)
         for _ in range(args.seconds):
             traci.simulationStep()
@@ -169,9 +245,12 @@ def main() -> None:
                 if step % 2 == 0:
                     try:
                         if process_pending(orion, tl_id, run_id):
-                            orion.upsert_traffic(snapshot(tl_id, run_id))
+                            current = snapshot(tl_id, run_id)
+                            orion.upsert_traffic(current)
                     except requests.RequestException as exc:
                         print(f"[FIWARE ERROR] control: {exc}", flush=True)
+            if displays:
+                update_countdowns(tl_id, displays)
             if step % 10 == 0:
                 print("[TRAFFIC] " + json.dumps(current, ensure_ascii=False), flush=True)
             if args.delay:

@@ -1,21 +1,29 @@
-"""Client MCP that thong qua stdio (KHONG goi function Tool truc tiep)."""
+"""Client for the local Streamable HTTP gateway."""
 from __future__ import annotations
 import argparse
 import asyncio
 import json
-from pathlib import Path
+import os
 import sys
-from mcp import Client, StdioServerParameters
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 
-ROOT = Path(__file__).resolve().parent
+URL = "http://127.0.0.1:8000/mcp"
 
 async def main():
     parser = argparse.ArgumentParser(description="MCP Client demo for SUMO/FIWARE")
     parser.add_argument("action", choices=["list", "status", "light", "extend"])
     parser.add_argument("seconds", type=int, nargs="?", default=10)
     args = parser.parse_args()
-    server = StdioServerParameters(command=sys.executable, args=[str(ROOT / "mcp_server.py")])
-    async with Client(server) as client:
+    token = os.environ.get("MCP_TOKEN")
+    if not token:
+        parser.exit(1, "Set MCP_TOKEN to a bearer token from the local administrator.\n")
+    async with (
+        httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, trust_env=False) as http,
+        Client(streamable_http_client(URL, http_client=http)) as client,
+    ):
         if args.action == "list":
             result = await client.list_tools()
             print("[MCP] Tools: ", [t.name for t in result.tools])
@@ -26,7 +34,16 @@ async def main():
             "extend": ("extend_green_time", {"junction_id": "J1", "extra_seconds": args.seconds}),
         }[args.action]
         print(f"[MCP] tools/call: {name}({params})")
-        result = await client.call_tool(name, params)
+        try:
+            result = await client.call_tool(name, params)
+        except MCPError as exc:
+            if exc.code == -32003:
+                print("[MCP] BLOCK: role cannot call this tool", file=sys.stderr)
+                return 1
+            if exc.code == -32004:
+                print(f"[MCP] BLOCK (ABAC): {exc.message}", file=sys.stderr)
+                return 1
+            raise
         data = getattr(result, "structured_content", None)
         if data is not None:
             # SDK co the boc result khi Tool tra ve structured content
@@ -37,6 +54,10 @@ async def main():
                     print(c.text)
         if getattr(result, "is_error", False):
             print("[MCP] Tool error", file=sys.stderr)
+            return 1
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        sys.exit(asyncio.run(main()))
+    except Exception:
+        sys.exit("MCP request failed. Check gateway, token and tool permissions.")

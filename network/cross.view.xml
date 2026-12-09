@@ -13,6 +13,8 @@
             </colorScheme>
         </junctions>
         <vehicles vehicleMode="0" vehicleQuality="2" showBlinker="1"/>
+        <pois poiName_show="0" poiType_show="1" poiType_size="112" poiType_constantSize="1"
+              poiType_color="249,250,242" poiType_bgColor="24,30,33"/>
         <polys polyName_show="0" polyType_show="0"/>
     </scheme>
     <!-- J1 is at (200, 200) after netconvert applies the network offset. -->

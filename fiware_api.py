@@ -1,10 +1,12 @@
-"""NGSI-v2 REST helper, Orion chi mo tren localhost cho demo."""
+"""NGSI-v2 client for the authenticated loopback proxy."""
 from __future__ import annotations
 import os
-from urllib.parse import quote
+from pathlib import Path
+from urllib.parse import quote, urlsplit
 import requests
 
-ORION_URL = os.environ.get("ORION_URL", "http://127.0.0.1:1026").rstrip("/")
+ORION_URL = "https://127.0.0.1:8443"
+PKI = Path(__file__).resolve().parent / "secrets" / "mtls"
 TRAFFIC_ID = "urn:ngsi-ld:TrafficFlowObserved:J1"
 COMMAND_TYPE = "TrafficLightCommand"
 
@@ -26,9 +28,24 @@ def values(entity: dict) -> dict:
 
 
 class Orion:
-    def __init__(self, url: str | None = None):
-        self.base = (url or ORION_URL).rstrip("/")
+    def __init__(self, url: str | None = None, *, service: str = "gateway"):
+        self.base = (url or os.environ.get("ORION_URL", ORION_URL)).rstrip("/")
+        parsed = urlsplit(self.base)
+        if (parsed.scheme != "https" or parsed.hostname not in {"127.0.0.1", "localhost"}
+                or parsed.username is not None or parsed.path or parsed.query or parsed.fragment):
+            raise ValueError("Orion requires a loopback HTTPS origin")
+        if service not in {"gateway", "bridge"}:
+            raise ValueError("Unknown Orion service identity")
         self.session = requests.Session()
+        self.session.trust_env = False
+        self.session.max_redirects = 0
+        self.session.verify = str(PKI / "ca.pem")
+        self.session.cert = (str(PKI / service / "cert.pem"), str(PKI / service / "key.pem"))
+
+    def version(self):
+        response = self.session.get(self.base + "/version", timeout=3)
+        response.raise_for_status()
+        return response.json()
 
     def entity_path(self, entity_id: str):
         return f"{self.base}/v2/entities/{quote(entity_id, safe='')}"
