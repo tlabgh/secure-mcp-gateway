@@ -37,6 +37,9 @@ async def main():
         try:
             result = await client.call_tool(name, params)
         except MCPError as exc:
+            if exc.code == -32602:
+                print(f"[MCP] Invalid request: {exc.message}", file=sys.stderr)
+                return 1
             if exc.code == -32003:
                 print("[MCP] BLOCK: role cannot call this tool", file=sys.stderr)
                 return 1

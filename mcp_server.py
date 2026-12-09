@@ -5,13 +5,12 @@ import time
 import uuid
 import requests
 from mcp.server import MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.mcpserver.tools import Tool
+from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
 import uvicorn
 from security import BearerGateway, ORIGIN, authorize, signing_key
+from validation import MAX_BODY_BYTES, TOOL_ARGUMENTS, ExtensionSeconds, JunctionId, ValidatedHTTP
 from fiware_api import Orion, TRAFFIC_ID, COMMAND_TYPE, attr, values
-
-mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[authorize])
-
 
 def traffic_context() -> dict:
     d = values(Orion().get(TRAFFIC_ID))
@@ -28,8 +27,7 @@ def traffic_context() -> dict:
     return d
 
 
-@mcp.tool()
-def get_traffic_status(junction_id: str = "J1") -> dict:
+def get_traffic_status(junction_id: JunctionId = "J1") -> dict:
     """Truy van so xe, so xe dung va toc do trung binh tai nga tu J1 tu FIWARE Orion."""
     if junction_id != "J1":
         return {"success": False, "error": "Demo chi co nga tu J1"}
@@ -45,8 +43,7 @@ def get_traffic_status(junction_id: str = "J1") -> dict:
         return {"success": False, "error": f"Khong lay duoc du lieu FIWARE: {e}"}
 
 
-@mcp.tool()
-def get_traffic_light_status(junction_id: str = "J1") -> dict:
+def get_traffic_light_status(junction_id: JunctionId = "J1") -> dict:
     """Truy van trang thai den J1 va so giay con lai cua pha hien tai tu FIWARE Orion."""
     if junction_id != "J1":
         return {"success": False, "error": "Demo chi co nga tu J1"}
@@ -62,8 +59,7 @@ def get_traffic_light_status(junction_id: str = "J1") -> dict:
         return {"success": False, "error": f"Khong lay duoc trang thai den: {e}"}
 
 
-@mcp.tool()
-def extend_green_time(junction_id: str, extra_seconds: int) -> dict:
+def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds) -> dict:
     """Yeu cau keo dai pha xanh dang chay 5..15 giay; ghi lenh vao Orion, TraCI thuc thi."""
     if junction_id != "J1":
         return {"success": False, "error": "Demo chi cho phep J1"}
@@ -110,11 +106,22 @@ def extend_green_time(junction_id: str, extra_seconds: int) -> dict:
         return {"success": False, "error": f"Loi API FIWARE: {e}"}
 
 
+def validated_tool(handler):
+    tool = Tool.from_function(handler)
+    tool.parameters = TOOL_ARGUMENTS[tool.name].model_json_schema()
+    return tool
+
+
+mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[authorize],
+                tools=[validated_tool(handler) for handler in
+                       (get_traffic_status, get_traffic_light_status, extend_green_time)])
+
+
 def create_app():
     transport = TransportSecuritySettings(enable_dns_rebinding_protection=True,
                                           allowed_hosts=["127.0.0.1:8000"], allowed_origins=[ORIGIN])
     app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=transport)
-    return BearerGateway(app, signing_key())
+    return BearerGateway(RequestBodyLimitMiddleware(ValidatedHTTP(app), MAX_BODY_BYTES), signing_key())
 
 
 if __name__ == "__main__":

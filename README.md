@@ -19,6 +19,7 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 - `fiware_api.py` cấu hình phiên HTTPS, CA và cặp cert/key riêng cho Gateway hoặc bridge. Cả kiểm tra phiên bản và truy cập entity NGSI-v2 đều đi qua proxy.
 - `mcp_server.py` phục vụ ba Tool tại `http://127.0.0.1:8000/mcp` bằng Streamable HTTP (SDK 2.3.0). `mcp_client_demo.py` dùng token trong `MCP_TOKEN` cho các lệnh `list`, `status`, `light`, `extend`.
 - `security.py` xác thực từng request HTTP, kiểm RBAC theo tên Tool rồi kiểm ABAC theo ngã tư và số giây yêu cầu. CLI cấp JWT dành cho quản trị viên có khóa ký.
+- `validation.py` kiểm tra JSON-RPC và định nghĩa schema nghiêm ngặt của ba Tool. Gateway công bố cùng schema qua `tools/list` và áp dụng trước khi xét ABAC.
 - `network/cross.sumocfg` nạp mạng đường `cross.net.xml`, luồng và loại xe `cross.rou.xml`, cảnh quan `cross.streetscape.add.xml` và góc nhìn `cross.view.xml`. Khi thiếu mạng đường, bridge gọi netconvert để sinh từ `cross.nod.xml` và `cross.edg.xml`.
 - `docker-compose.yml` giữ volume MongoDB, tách mạng nội bộ `broker` (proxy, Orion) và `database` (Orion, MongoDB). Chỉ proxy có cổng công bố trên Windows. `nginx.conf` yêu cầu chứng thư client từ CA của demo và chỉ cho phép hai subject dịch vụ. `setup_mtls.py` sinh PKI cục bộ bằng cryptography.
 - `tests/test_logic.py` kiểm tra xử lý lệnh và dữ liệu NGSI-v2. `.gitignore` quy định các file cục bộ. Báo cáo và ảnh minh chứng được lưu riêng ngoài thư mục mã nguồn.
@@ -157,13 +158,51 @@ $commandId = Read-Host 'Nhap commandId tu ket qua extend'
 .\.venv\Scripts\python.exe -c "import sys; from fiware_api import Orion,values; print(values(Orion().get(sys.argv[1])))" $commandId
 ```
 
+## Giai đoạn 3.1 — Request Validation
+
+Gateway xác thực JWT, sau đó đếm số byte body thực nhận qua middleware của MCP SDK 2.3.0. Giới hạn **64 KiB (65.536 byte)** đủ chỗ cho handshake và metadata của ba Tool có tham số ngắn. Giới hạn áp dụng cả khi HTTP gửi nhiều chunk và không khai báo `Content-Length`. POST yêu cầu `application/json` và một thông điệp JSON-RPC 2.0 mã hóa UTF-8. Gateway kiểm tra envelope rồi để SDK xử lý phiên bản giao thức, initialize, notifications và dispatch.
+
+Với `tools/call`, thứ tự là tên Tool → RBAC → schema arguments → ABAC → handler → Orion qua mTLS. Hai Tool đọc cho phép bỏ `arguments` hoặc dùng `{}` để chọn J1. Tool điều khiển bắt buộc có cả `junction_id` và `extra_seconds`. Tên Tool phải khớp chính xác một trong ba tên đã đăng ký, mã ngã tư phải đúng chuỗi hai ký tự `J1`. Trường thừa trong arguments bị chặn. Metadata giao thức như `_meta` thuộc `params`.
+
+| Yêu cầu | Kết quả quan sát |
+| --- | --- |
+| Viewer đọc J1 hoặc operator gọi `extend` với số nguyên 5–15 trong trần JWT | Qua validation và chính sách. Bridge quyết định `APPLIED` hoặc `REJECTED` theo pha thực tế |
+| Sai tên Tool, thiếu/thừa trường, `J2`, số giây là `true`, `"10"`, `10.0`, `null`, 4 hoặc 16 | JSON-RPC `-32602` |
+| Viewer điều khiển / JWT không cấp J1 / operator vượt trần đã ký | RBAC `-32003` / ABAC `-32004` |
+| JSON hỏng hoặc khóa JSON trùng / envelope sai | HTTP 400 với `-32700` / `-32600` |
+| Body vượt 65.536 byte / sai Content-Type | HTTP 413 / 415 |
+
+**Demo trên Windows.** Tại PowerShell A, chạy Compose và bridge theo mục *Chạy trên Windows*. Tại PowerShell B, dùng các lệnh cấp token và khởi động Gateway ở mục *Chạy Gateway và quan sát RBAC/ABAC*. Giữ nguyên B rồi chạy:
+
+```powershell
+$env:MCP_TOKEN = $operator
+& $py mcp_client_demo.py list
+& $py mcp_client_demo.py extend 16     # Invalid request
+$env:MCP_TOKEN = $limited
+& $py mcp_client_demo.py extend 15     # BLOCK (ABAC)
+$env:MCP_TOKEN = $operator
+& $py mcp_client_demo.py extend 10     # chọn lúc pha xanh còn ít nhất 10 giây
+```
+
+Để thử sai kiểu từ PowerShell B, gửi JSON trực tiếp vì CLI phân tích tham số dòng lệnh thành số nguyên:
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:MCP_TOKEN"; Accept = 'application/json, text/event-stream' }
+$body = '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"extend_green_time","arguments":{"junction_id":"J1","extra_seconds":"10"}}}'
+$reply = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/mcp' -Headers $headers -ContentType 'application/json' -Body $body
+$reply.error
+Remove-Variable headers
+```
+
+Kết quả mong đợi là mã `-32602`. Chỉ lệnh đi đến bridge mới có dòng `[COMMAND]` ở A. Có thể truy vấn `commandId` qua mTLS theo mục 2.3 để đối chiếu với SUMO.
+
 ## Kiểm thử và tiến độ
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Suite gồm bảy test logic cũ và các test Gateway qua socket HTTP loopback thật với Orion giả lập để kiểm tra quyền và tác dụng phụ. Demo đầy đủ dùng Orion, bridge và SUMO thật theo các lệnh phía trên. Đối chiếu `APPLIED` cùng số giây trước/sau khi trình diễn.
+Suite kiểm thử logic mô phỏng, đồng hồ và các chính sách Gateway. Test Gateway gửi HTTP qua socket loopback và dùng Orion giả lập để kiểm tra yêu cầu bị từ chối trước khi tạo client Orion. Các test truyền tải mTLS dùng proxy và Orion thật. Demo đầy đủ dùng thêm bridge và SUMO GUI. Đối chiếu `APPLIED` cùng số giây trước/sau khi trình diễn.
 
 Để bật cả kiểm thử proxy thật, giữ Compose đang chạy và chạy từ tài khoản có chứng thư dịch vụ:
 
