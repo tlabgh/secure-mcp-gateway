@@ -58,6 +58,25 @@ Trong terminal A, khởi chạy bridge và giữ cửa sổ mở:
 .\.venv\Scripts\python.exe run_demo.py --fiware --seconds 1200 --delay 0.2
 ```
 
+### Quan sát đồng hồ đèn J1
+
+Để trình bày chậm, chọn lệnh sau ở terminal A khi bắt đầu phiên mô phỏng. Một bước của J1 dài một giây mô phỏng. `--delay 1` thêm một giây chờ thực sau mỗi bước. Muốn chỉ xem đồng hồ, có thể bỏ `--fiware`. Mở bằng `run_demo.py` để bridge cập nhật số trên SUMO GUI.
+
+```powershell
+.\.venv\Scripts\python.exe run_demo.py --fiware --seconds 1200 --delay 1
+```
+
+Mỗi hướng có một bảng số cạnh vạch dừng, trên lề phải của làn vào. Chấm màu thể hiện tín hiệu hiện hành. Bridge dùng `getControlledLinks()` để xác định các tín hiệu của từng làn và đọc chương trình đèn đang chạy. Số xanh và vàng là số giây tới khi đổi màu. Số đỏ là thời gian tới lúc hướng đó xanh, kể cả các pha trung gian. Ví dụ, nếu Đông–Tây đang xanh còn 11 giây, tiếp theo là 3 giây vàng, thì Bắc–Nam hiển thị 14. Giá trị được tính từ thời điểm chuyển pha của TraCI và làm tròn lên. `00` có thể xuất hiện ở bước chạm mốc chuyển pha. Với chương trình thích ứng, nhánh kế tiếp không xác định hoặc các tín hiệu cùng làn khác màu, bảng hiển thị `--`.
+
+Để thử kéo dài, khởi động Gateway và cấp token operator ở terminal B theo mục bên dưới. Khi đèn xanh còn khoảng 10 giây trở lên, chạy:
+
+```powershell
+$env:MCP_TOKEN = $operator
+& $py mcp_client_demo.py extend 10
+```
+
+Đọc `beforeRemainingSeconds`, `afterRemainingSeconds` và `executedAtSimSecond` ở B. Nếu `APPLIED`, tại cùng giây thực thi, cả hai bảng xanh và cả hai bảng đỏ tăng đúng 10 giây. Ở A, dòng `[COMMAND]` có cùng ID. Khi so bằng mắt giữa hai khung hình liên tiếp, nhớ tính cả một giây mô phỏng đã trôi qua. Nếu B báo `REJECTED` do đèn vàng hoặc pha xanh sắp hết, chờ lượt xanh kế tiếp.
+
 ## Chạy Gateway và quan sát RBAC/ABAC
 
 Giữ terminal A chạy bridge. Trong **PowerShell B của quản trị viên**, chạy từ thư mục project. Ví dụ tạo khóa ngẫu nhiên riêng cho buổi demo và cấp bốn token có hạn 15 phút. Operator giới hạn và operator thường có cùng role. Giá trị trần trong JWT quyết định số giây được phép yêu cầu mỗi lần. Token cuối có danh sách ngã tư rỗng để thử tình huống bị từ chối. Gateway thừa hưởng khóa ký lúc khởi chạy.
