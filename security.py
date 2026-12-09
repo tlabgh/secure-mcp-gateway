@@ -10,6 +10,7 @@ import jwt
 from mcp.shared.exceptions import MCPError
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
+from validation import ExtendArguments, validate_arguments, validate_tool_name
 
 ISSUER = "sumo-local-admin"
 AUDIENCE = "sumo-j1-gateway"
@@ -90,17 +91,11 @@ class BearerGateway:
             identity.reset(marker)
 
 
-def check_attributes(principal, name, arguments):
-    if not isinstance(arguments, dict) or {"allowed_junctions", "max_extend_seconds", "role"} & arguments.keys():
-        raise MCPError(code=-32004, message="Invalid tool arguments for policy")
-    # Read handlers default to J1. The control handler requires an explicit target.
-    junction = arguments.get("junction_id", "J1" if name in READ_TOOLS else None)
-    if junction != "J1" or junction not in principal.allowed_junctions:
+def check_attributes(principal, arguments):
+    if arguments.junction_id not in principal.allowed_junctions:
         raise MCPError(code=-32004, message="Junction outside permitted scope")
-    if name == "extend_green_time":
-        seconds = arguments.get("extra_seconds")
-        if type(seconds) is not int or not 5 <= seconds <= principal.max_extend_seconds:
-            raise MCPError(code=-32004, message="Extension outside permitted range")
+    if isinstance(arguments, ExtendArguments) and arguments.extra_seconds > principal.max_extend_seconds:
+        raise MCPError(code=-32004, message="Extension outside permitted range")
 
 
 async def authorize(ctx, call_next):
@@ -109,10 +104,13 @@ async def authorize(ctx, call_next):
     if principal is None:
         raise MCPError(code=-32001, message="Authentication required")
     if ctx.method == "tools/call":
-        name = (ctx.params or {}).get("name")
-        if not isinstance(name, str) or name not in PERMISSIONS[principal.role]:
+        params = ctx.params or {}
+        name = params.get("name")
+        validate_tool_name(name)
+        if name not in PERMISSIONS[principal.role]:
             raise MCPError(code=-32003, message="Tool forbidden")
-        check_attributes(principal, name, ctx.params.get("arguments", {}))
+        arguments = validate_arguments(name, params)
+        check_attributes(principal, arguments)
     return await call_next(ctx)
 
 
