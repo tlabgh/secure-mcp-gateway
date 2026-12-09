@@ -107,7 +107,7 @@ class DemoTests(unittest.TestCase):
             def post(self, url, json, timeout):
                 self.calls.append((url, json))
                 return FakeResponse(422 if url.endswith("/v2/entities") else 204)
-        db = Orion("http://127.0.0.1:1026")
+        db = Orion()
         db.session = FakeSession()
         db.upsert_traffic({"vehicleCount": 40, "runId": "demo"})
         self.assertTrue(db.session.calls[1][0].endswith("/attrs"))

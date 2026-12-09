@@ -1,7 +1,7 @@
 """SUMO TraCI simulator bridge to FIWARE Orion NGSI-v2.
 
 Chay CHUNG voi MCP Client trong terminal khac; lenh MCP di qua Orion.
-Chua co authentication / Secure Gateway: chi demo local, khong public.
+Bridge authenticates to the local Orion proxy with its own client certificate.
 """
 from __future__ import annotations
 import argparse
@@ -114,7 +114,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SUMO J1 TraCI <-> FIWARE Orion bridge")
     parser.add_argument("--headless", action="store_true", help="Chay SUMO khong giao dien")
     parser.add_argument("--fiware", action="store_true", help="Bat dong bo va nhan lenh Orion")
-    parser.add_argument("--orion", default="http://127.0.0.1:1026")
+    parser.add_argument("--orion", help="HTTPS origin of the local mTLS proxy")
     parser.add_argument("--seconds", type=int, default=1200)
     parser.add_argument("--delay", type=float, default=0.2, help="Thoi gian thuc nghi moi buoc mo phong")
     parser.add_argument("--auto-extend", action="store_true", help="Demo cu: tu tang 10s o giay 15")
@@ -124,18 +124,18 @@ def main() -> None:
     if args.auto_extend and args.fiware:
         parser.error("Khong bat --auto-extend cung voi --fiware; dung MCP de ra lenh")
     build_network()
+    orion = None
     if args.fiware:
         # Fail-fast: neu Orion tat thi thong bao thay vi chay SUMO khong co bridge.
         try:
-            r = requests.get(args.orion.rstrip("/") + "/version", timeout=3)
-            r.raise_for_status()
-        except requests.RequestException as exc:
-            parser.error(f"Orion chua hoat dong tai {args.orion}: {exc}")
+            orion = Orion(args.orion, service="bridge")
+            orion.version()
+        except (OSError, ValueError) as exc:
+            parser.error(f"Khong ket noi duoc toi Orion qua mTLS: {exc}")
 
     cmd = [find_binary("sumo" if args.headless else "sumo-gui"),
            "-c", str(NET_DIR / "cross.sumocfg"), "--start", "--seed", "42"]
     run_id = str(uuid.uuid4())
-    orion = Orion(args.orion) if args.fiware else None
     started = False
     tl_id = None
     auto_used = False

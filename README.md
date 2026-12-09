@@ -5,9 +5,10 @@
 ## Kiến trúc
 
 ```text
-MCP Client ── HTTP + JWT ── Gateway / MCP Server ── NGSI-v2 ── Orion ── MongoDB
-                                                               ↕
-                                                          Python bridge ── TraCI ── SUMO
+Windows                                         Docker Desktop
+MCP Client ── JWT :8000 ── Gateway ── mTLS ──┐
+                                           ├── NGINX :8443 ── Orion :1026 ── MongoDB
+SUMO-GUI ── TraCI ── Python bridge ── mTLS ──┘                 (broker)       (database)
 ```
 
 Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái từ Orion. Với `extend_green_time`, server tạo một lệnh gắn với `runId`. Bridge của phiên tương ứng kiểm tra pha đèn, thực thi qua TraCI và ghi kết quả để client đọc. Chỉ trạng thái `APPLIED` xác nhận pha đã được kéo dài.
@@ -15,11 +16,11 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 ## Các thành phần
 
 - `run_demo.py` khởi chạy SUMO, thu thập trạng thái và xử lý lệnh bằng TraCI.
-- `fiware_api.py` đọc và cập nhật entity NGSI-v2 trên Orion.
+- `fiware_api.py` cấu hình phiên HTTPS, CA và cặp cert/key riêng cho Gateway hoặc bridge. Cả kiểm tra phiên bản và truy cập entity NGSI-v2 đều đi qua proxy.
 - `mcp_server.py` phục vụ ba Tool tại `http://127.0.0.1:8000/mcp` bằng Streamable HTTP (SDK 2.3.0). `mcp_client_demo.py` dùng token trong `MCP_TOKEN` cho các lệnh `list`, `status`, `light`, `extend`.
 - `security.py` xác thực từng request HTTP, kiểm RBAC theo tên Tool rồi kiểm ABAC theo ngã tư và số giây yêu cầu. CLI cấp JWT dành cho quản trị viên có khóa ký.
 - `network/cross.sumocfg` nạp mạng đường `cross.net.xml`, luồng và loại xe `cross.rou.xml`, cảnh quan `cross.streetscape.add.xml` và góc nhìn `cross.view.xml`. Khi thiếu mạng đường, bridge gọi netconvert để sinh từ `cross.nod.xml` và `cross.edg.xml`.
-- `docker-compose.yml` cấu hình Orion 4.7 và MongoDB 8 với volume lưu dữ liệu. `requirements.txt` khai báo TraCI, requests và MCP Python SDK v2.
+- `docker-compose.yml` giữ volume MongoDB, tách mạng nội bộ `broker` (proxy, Orion) và `database` (Orion, MongoDB). Chỉ proxy có cổng công bố trên Windows. `nginx.conf` yêu cầu chứng thư client từ CA của demo và chỉ cho phép hai subject dịch vụ. `setup_mtls.py` sinh PKI cục bộ bằng cryptography.
 - `tests/test_logic.py` kiểm tra xử lý lệnh và dữ liệu NGSI-v2. `.gitignore` quy định các file cục bộ. Báo cáo và ảnh minh chứng được lưu riêng ngoài thư mục mã nguồn.
 
 ## Chạy trên Windows
@@ -27,26 +28,28 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 Cài Python 3.13, SUMO 1.28 và Docker Desktop. Đưa thư mục `bin` của SUMO vào PATH hoặc đặt `SUMO_HOME` trỏ tới thư mục cài SUMO. Từ PowerShell ở thư mục project, tạo môi trường một lần:
 
 ```powershell
-py -3.13 -m venv .venv
+if (!(Test-Path .\.venv\Scripts\python.exe)) { py -3.13 -m venv .venv }
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Để xem riêng giao diện J1, chạy `.\.venv\Scripts\python.exe run_demo.py`. Để demo đủ ba Tool, bật Docker Desktop. Trên máy hiện tại, Orion và MongoDB thuộc Compose project **`sumo-junction-starter`**. Chạy các lệnh sau từ thư mục có `docker-compose.yml`. Luôn truyền `-p sumo-junction-starter` để dùng đúng container và volume hiện có.
+Để xem riêng giao diện J1, chạy `.\.venv\Scripts\python.exe run_demo.py`. Để chạy đủ hệ thống, bật Docker Desktop. Trong **PowerShell A**, từ thư mục chứa `docker-compose.yml`, dùng đúng project **`sumo-junction-starter`**. Máy đã chuẩn bị sẽ dùng lại chứng thư. Trên máy mới cần Python 3.13 để công cụ tạo thư mục khóa với ACL riêng. Khi chuyển từ giai đoạn 2.2, kết thúc phiên mô phỏng cũ trước khi đổi mạng.
 
 ```powershell
+if (!(Test-Path .\secrets\mtls)) { .\.venv\Scripts\python.exe setup_mtls.py }
 docker compose -p sumo-junction-starter config --quiet
-docker compose -p sumo-junction-starter ps -a
-curl.exe -f http://127.0.0.1:1026/version
+docker compose -p sumo-junction-starter up -d --wait
+docker compose -p sumo-junction-starter ps
+.\.venv\Scripts\python.exe -c "from fiware_api import Orion; print(Orion().version()['orion']['version'])"
 ```
 
-Dùng lại Orion nếu lệnh trả phiên bản. Để chạy lại các container đã dừng, dùng `docker compose -p sumo-junction-starter start`. Khi cài lần đầu trên máy mới, dùng `docker compose -p sumo-junction-starter up -d`. Sau buổi demo, dừng bridge bằng Ctrl+C rồi chạy `docker compose -p sumo-junction-starter stop` để giữ container và volume MongoDB cho lần sau.
+Kỳ vọng thấy `127.0.0.1:8443->8443/tcp` ở proxy và lệnh Python trả `4.7.0`. `1026/tcp` và `27017/tcp` trong cột PORTS là cổng container; hai dòng này không có địa chỉ Windows được ánh xạ. Nếu trước đây đã đặt `ORION_URL` trỏ về HTTP, bỏ biến cũ ở terminal A và B bằng `Remove-Item Env:ORION_URL -ErrorAction SilentlyContinue` trước khi chạy Python. Mặc định là `https://127.0.0.1:8443`.
 
-**Nếu Orion liên tục khởi động lại**, xem log bằng `docker compose -p sumo-junction-starter logs --tail 40 orion`. Nếu log báo còn `/tmp/contextBroker.pid`, kiểm tra MongoDB đã healthy rồi chạy các lệnh dưới đây. Cũng dùng quy trình này để áp dụng `tmpfs` cho một container Orion cũ. Thao tác sẽ ngắt broker trong chốc lát và chỉ tạo lại Orion. Khi `/tmp` nằm trên tmpfs, file PID tạm sẽ mất khi container dừng. Dữ liệu entity nằm ở volume MongoDB.
+Nếu Orion liên tục khởi động lại, xem `docker compose -p sumo-junction-starter logs --tail 40 orion`. Khi lỗi do PID cũ và MongoDB đã healthy, tạo lại riêng Orion. Compose dùng tmpfs cho `/tmp` và volume `sumo-junction-starter_mongo_data` cho dữ liệu MongoDB.
 
 ```powershell
 docker compose -p sumo-junction-starter up -d --no-deps --force-recreate orion
 docker compose -p sumo-junction-starter ps
-curl.exe -f http://127.0.0.1:1026/version
+.\.venv\Scripts\python.exe -c "from fiware_api import Orion; print(Orion().version())"
 ```
 
 Trong terminal A, khởi chạy bridge và giữ cửa sổ mở:
@@ -96,6 +99,7 @@ $env:MCP_TOKEN = $operator
 Remove-Item Env:MCP_TOKEN
 Remove-Variable viewer,operator,limited,noJunction
 Stop-Process -Id $gateway.Id
+docker compose -p sumo-junction-starter stop
 ```
 
 Khi chia tài khoản, quản trị viên giữ khóa trong môi trường riêng và chỉ giao từng người token tương ứng qua kênh riêng. Client chỉ cần `MCP_TOKEN`. Ai đọc được khóa HS256 đều có thể cấp token. Thay khóa và khởi động lại Gateway để vô hiệu toàn bộ token cũ. Tránh ghi khóa hoặc token vào mã nguồn, lịch sử lệnh, log hay Git.
@@ -106,7 +110,33 @@ Hai claim bắt buộc là `allowed_junctions` (mảng các mã như `J1`, khôn
 
 Gateway dùng PyJWT kiểm chữ ký HS256, thời hạn, issuer, audience và subject. Middleware SDK đối chiếu tên Tool với danh sách quyền của role trong JWT đã xác minh. Thiếu quyền bị chặn trước FIWARE. Gateway kiểm Host, chỉ nhận Origin cùng địa chỉ nếu có, xác thực cả yêu cầu khám phá Tool và từ chối header phiên trong chế độ stateless. Điểm vào chính chạy HTTP trên loopback. Middleware Tool cũng từ chối lời gọi qua SDK khi thiếu danh tính.
 
-Cơ chế cấp token là CLI cục bộ. OAuth, thu hồi từng token, chống replay, rate limiting và audit logging chưa được triển khai. Bearer token bị lộ có thể được dùng lại tới khi hết hạn. Tiến trình trên máy chủ vẫn có thể truy cập Orion tại cổng 1026 trực tiếp, kể cả ghi lệnh cho bridge. RBAC chỉ bảo vệ đường qua Gateway. Các bước kiểm tra HTTP mới có thể đặt tại `BearerGateway`; chính sách theo Tool bổ sung tại chuỗi middleware trước handler.
+Cơ chế cấp token là CLI cục bộ. OAuth, thu hồi từng token, chống replay, rate limiting và audit logging chưa được triển khai. Bearer token bị lộ có thể được dùng lại tới khi hết hạn.
+
+## Giai đoạn 2.3: mạng riêng và danh tính dịch vụ
+
+CA riêng ký chứng thư proxy với SAN IP `127.0.0.1` và DNS `localhost`, cùng hai chứng thư client `j1-gateway` và `j1-bridge`. Mỗi dịch vụ có khóa riêng. Khóa ký CA chỉ tồn tại trong bộ nhớ khi thiết lập. Proxy chỉ mount chứng thư CA công khai và thư mục TLS máy chủ ở chế độ chỉ đọc. Python kiểm tra CA, tên máy chủ và không theo chuyển hướng sang endpoint khác. Hai dịch vụ đã xác thực được tin cậy truy cập NGSI-v2; phân quyền người dùng nằm ở MCP Gateway.
+
+Thư mục `secrets/mtls` được Git bỏ qua. Chứng thư dịch vụ có hạn 365 ngày. Công cụ từ chối ghi đè PKI hiện có. Khi đến hạn hoặc lộ khóa, quản trị viên cần lên lịch thay đồng bộ CA và cả ba bộ chứng thư, nạp lại proxy và khởi động lại dịch vụ.
+
+Kiểm tra ACL trong PowerShell quản trị demo (chỉ đọc):
+
+```powershell
+whoami
+icacls .\secrets\mtls
+icacls .\secrets\mtls\gateway\key.pem
+icacls .\secrets\mtls\bridge\key.pem
+icacls .\secrets\mtls\proxy\key.pem
+```
+
+Demo một tài khoản bảo vệ đường mạng nhưng tiến trình chạy dưới chính danh tính có quyền đọc khóa vẫn có thể dùng khóa. Để kiểm thử phân tách thật, quản trị viên chuẩn bị tài khoản client Windows tiêu chuẩn riêng, không có quyền Docker, quản trị, đọc khóa hoặc sửa code/cấu hình mà dịch vụ chạy. Cho client bản mã chỉ đọc, Python, thư viện cần thiết và một JWT do quản trị viên cấp; client không cần PKI hoặc khóa ký JWT. Đăng nhập tài khoản đó và kiểm tra: đọc khóa dịch vụ phải bị Access Denied, không quản lý được Docker, gọi MCP chỉ được trong phạm vi JWT. Nếu chạy Gateway và bridge bằng hai tài khoản riêng, quản trị viên cấp từng tài khoản quyền đọc CA công khai và đúng khóa riêng của nó. Quản trị Windows, Docker daemon và người có quyền sửa dịch vụ thuộc ranh giới tin cậy.
+
+Để xem entity từ tài khoản dịch vụ/quản trị trong một PowerShell ở thư mục project:
+
+```powershell
+.\.venv\Scripts\python.exe -c "from fiware_api import Orion,TRAFFIC_ID,values; print(values(Orion().get(TRAFFIC_ID)))"
+$commandId = Read-Host 'Nhap commandId tu ket qua extend'
+.\.venv\Scripts\python.exe -c "import sys; from fiware_api import Orion,values; print(values(Orion().get(sys.argv[1])))" $commandId
+```
 
 ## Kiểm thử và tiến độ
 
@@ -115,3 +145,13 @@ Cơ chế cấp token là CLI cục bộ. OAuth, thu hồi từng token, chống
 ```
 
 Suite gồm bảy test logic cũ và các test Gateway qua socket HTTP loopback thật với Orion giả lập để kiểm tra quyền và tác dụng phụ. Demo đầy đủ dùng Orion, bridge và SUMO thật theo các lệnh phía trên. Đối chiếu `APPLIED` cùng số giây trước/sau khi trình diễn.
+
+Để bật cả kiểm thử proxy thật, giữ Compose đang chạy và chạy từ tài khoản có chứng thư dịch vụ:
+
+```powershell
+$env:TEST_ORION_MTLS = '1'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+Remove-Item Env:TEST_ORION_MTLS
+```
+
+Các test kiểm tra 1026 đóng, proxy từ chối client thiếu chứng thư, CA lạ và JWT đơn thuần, các ID lệnh bị chặn không tồn tại, hai danh tính hợp lệ truy cập được và Python từ chối chứng thư máy chủ khi CA không khớp.
