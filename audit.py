@@ -73,7 +73,7 @@ class RequestAudit:
         self.role = principal.role
 
     def event(self, layer, *, decision=None, code=None, reason=None, outcome=None, durable=False,
-              retry_after_seconds=None):
+              retry_after_seconds=None, original_command_id=None):
         """Call sites supply fixed reasons, validated business fields and known outcomes only."""
         self.blocked |= decision == "BLOCK"
         record = {
@@ -83,6 +83,7 @@ class RequestAudit:
             "subject": self.subject, "role": self.role, "method": self.method,
             "tool": self.tool, "arguments": self.arguments, "commandId": self.command_id,
             "retryAfterSeconds": retry_after_seconds,
+            "originalCommandId": original_command_id,
         }
         try:
             self.log.write({k: v for k, v in record.items() if v is not None}, durable=durable)

@@ -8,6 +8,7 @@ import time
 
 import jwt
 from mcp.shared.exceptions import MCPError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
 from audit import current_audit
@@ -107,7 +108,7 @@ def check_attributes(principal, arguments):
         raise MCPError(code=-32004, message="Extension outside permitted range")
 
 
-def authorize_tool_call(principal, params, audit, limiter):
+async def authorize_tool_call(principal, params, audit, limiter, replay_store):
     name = params.get("name")
     layer = "arguments_validation"
     try:
@@ -136,21 +137,31 @@ def authorize_tool_call(principal, params, audit, limiter):
         audit.event("rate_limit", decision="BLOCK", code=exc.code, reason=exc.data["reason"],
                     retry_after_seconds=exc.data["retryAfterSeconds"])
         raise
-    if control:
-        audit.command_id = f"urn:ngsi-ld:TrafficLightCommand:{audit.request_id}"
-    if not audit.event("rate_limit", decision="ALLOW", durable=control) and control:
+    audit.event("rate_limit", decision="ALLOW")
+    if not control:
+        return
+    command_id = f"urn:ngsi-ld:TrafficLightCommand:{audit.request_id}"
+    try:
+        await run_in_threadpool(replay_store.register, principal.issuer, principal.subject,
+                                arguments.nonce, arguments.timestamp, command_id)
+    except MCPError as exc:
+        audit.event("replay_protection", decision="BLOCK", code=exc.code, reason=exc.message,
+                    original_command_id=(exc.data or {}).get("commandId"))
+        raise
+    audit.command_id = command_id
+    if not audit.event("replay_protection", decision="ALLOW", durable=True):
         audit.event("audit", decision="BLOCK", code=-32005, reason="required_audit_unavailable")
         raise MCPError(code=-32005, message="Required control audit unavailable")
 
 
-async def authorize(ctx, call_next, *, limiter):
+async def authorize(ctx, call_next, *, limiter, replay_store):
     """SDK policy hook. Record protocol rejections without echoing SDK error data."""
     principal = identity.get()
     if principal is None:
         raise MCPError(code=-32001, message="Authentication required")
     audit = current_audit.get()
     if ctx.method == "tools/call":
-        authorize_tool_call(principal, ctx.params or {}, audit, limiter)
+        await authorize_tool_call(principal, ctx.params or {}, audit, limiter, replay_store)
     try:
         return await call_next(ctx)
     except MCPError as exc:

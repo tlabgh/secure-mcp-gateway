@@ -22,6 +22,7 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 - `validation.py` kiểm tra JSON-RPC và định nghĩa schema nghiêm ngặt của ba Tool. Gateway công bố cùng schema qua `tools/list` và áp dụng trước khi xét ABAC.
 - `audit.py` cấp mã yêu cầu, ghi nhật ký bảo mật JSON Lines và xoay vòng file trong `local-runs/audit/`.
 - `rate_limit.py` theo dõi lượt gọi trong cửa sổ trượt của một tiến trình Gateway.
+- `replay.py` kiểm tra độ mới của timestamp và đăng ký nonce của lệnh điều khiển trong SQLite cục bộ.
 - `network/cross.sumocfg` nạp mạng đường `cross.net.xml`, luồng và loại xe `cross.rou.xml`, cảnh quan `cross.streetscape.add.xml` và góc nhìn `cross.view.xml`. Khi thiếu mạng đường, bridge gọi netconvert để sinh từ `cross.nod.xml` và `cross.edg.xml`.
 - `docker-compose.yml` giữ volume MongoDB, tách mạng nội bộ `broker` (proxy, Orion) và `database` (Orion, MongoDB). Chỉ proxy có cổng công bố trên Windows. `nginx.conf` yêu cầu chứng thư client từ CA của demo và chỉ cho phép hai subject dịch vụ. `setup_mtls.py` sinh PKI cục bộ bằng cryptography.
 - `tests/test_logic.py` kiểm tra xử lý lệnh và dữ liệu NGSI-v2. `.gitignore` quy định các file cục bộ. Báo cáo và ảnh minh chứng được lưu riêng ngoài thư mục mã nguồn.
@@ -132,7 +133,7 @@ Hai claim bắt buộc là `allowed_junctions` (mảng các mã như `J1`, khôn
 
 Gateway dùng PyJWT kiểm chữ ký HS256, thời hạn, issuer, audience và subject. Middleware SDK đối chiếu tên Tool với danh sách quyền của role trong JWT đã xác minh. Thiếu quyền bị chặn trước FIWARE. Gateway kiểm Host, chỉ nhận Origin cùng địa chỉ nếu có, xác thực cả yêu cầu khám phá Tool và từ chối header phiên trong chế độ stateless. Điểm vào chính chạy HTTP trên loopback. Middleware Tool cũng từ chối lời gọi qua SDK khi thiếu danh tính.
 
-Cơ chế cấp token là CLI cục bộ. Bearer token bị lộ có thể được dùng lại tới khi hết hạn. OAuth, thu hồi từng token và chống replay chưa được triển khai.
+Cơ chế cấp token là CLI cục bộ. Bearer token bị lộ có thể được dùng lại tới khi hết hạn. OAuth và thu hồi từng token chưa được triển khai.
 
 ## Giai đoạn 2.3: mạng riêng và danh tính dịch vụ
 
@@ -164,7 +165,7 @@ $commandId = Read-Host 'Nhap commandId tu ket qua extend'
 
 Gateway xác thực JWT, sau đó đếm số byte body thực nhận qua middleware của MCP SDK 2.3.0. Giới hạn **64 KiB (65.536 byte)** đủ chỗ cho handshake và metadata của ba Tool có tham số ngắn. Giới hạn áp dụng cả khi HTTP gửi nhiều chunk và không khai báo `Content-Length`. POST yêu cầu `application/json` và một thông điệp JSON-RPC 2.0 mã hóa UTF-8. Gateway kiểm tra envelope rồi để SDK xử lý phiên bản giao thức, initialize, notifications và dispatch.
 
-Với `tools/call`, thứ tự là tên Tool → RBAC → schema arguments → ABAC → Rate Limiting → handler → Orion qua mTLS. Hai Tool đọc cho phép bỏ `arguments` hoặc dùng `{}` để chọn J1. Tool điều khiển bắt buộc có cả `junction_id` và `extra_seconds`. Tên Tool phải khớp chính xác một trong ba tên đã đăng ký, mã ngã tư phải đúng chuỗi hai ký tự `J1`. Trường thừa trong arguments bị chặn. Metadata giao thức như `_meta` thuộc `params`.
+Với `tools/call`, thứ tự là tên Tool → RBAC → schema arguments → ABAC → Rate Limiting. Lệnh điều khiển tiếp tục qua Replay Protection và bản ghi audit bắt buộc trước khi gọi handler và Orion qua mTLS. Hai Tool đọc cho phép bỏ `arguments` hoặc dùng `{}` để chọn J1. Tool điều khiển bắt buộc có `junction_id`, `extra_seconds`, `nonce` và `timestamp`. Tên Tool phải khớp chính xác một trong ba tên đã đăng ký, mã ngã tư phải đúng chuỗi hai ký tự `J1`. Trường thừa trong arguments bị chặn. Metadata giao thức như `_meta` thuộc `params`.
 
 | Yêu cầu | Kết quả quan sát |
 | --- | --- |
@@ -190,7 +191,8 @@ $env:MCP_TOKEN = $operator
 
 ```powershell
 $headers = @{ Authorization = "Bearer $env:MCP_TOKEN"; Accept = 'application/json, text/event-stream' }
-$body = '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"extend_green_time","arguments":{"junction_id":"J1","extra_seconds":"10"}}}'
+$arguments = @{ junction_id = 'J1'; extra_seconds = '10'; nonce = [guid]::NewGuid().ToString(); timestamp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+$body = @{ jsonrpc = '2.0'; id = 7; method = 'tools/call'; params = @{ name = 'extend_green_time'; arguments = $arguments } } | ConvertTo-Json -Depth 4
 $reply = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/mcp' -Headers $headers -ContentType 'application/json' -Body $body
 $reply.error
 Remove-Variable headers
@@ -204,7 +206,7 @@ Gateway sinh một UUID riêng cho mỗi yêu cầu HTTP, kể cả yêu cầu t
 
 Sau khi xác thực thành công, `subject` chứa SHA-256 của claim `sub` với tiền tố `sha256:`, còn `role` lấy từ danh tính đã kiểm tra. Gateway chỉ ghi tên phương thức và Tool đã nhận diện. `arguments` chỉ xuất hiện sau khi qua schema, gồm `junction_id` và, với lệnh điều khiển, `extra_seconds`. JWT, header, body, metadata và thông báo tự do từ Orion không được đưa vào JSONL.
 
-Sau khi lệnh qua ABAC và còn hạn mức, Gateway cấp `commandId`, ghi quyết định `rate_limit / ALLOW` và đồng bộ file xuống đĩa trước khi gọi handler. Nếu bước ghi bắt buộc lỗi, client nhận `-32005` và Orion chưa nhận lệnh. Sau khi handler trả về, bản ghi lớp `tool` dùng cùng ID và ghi `outcome`. Chỉ `APPLIED` xác nhận SUMO đã áp dụng. `REJECTED` hoặc `FAILED` là kết quả bridge báo về. `NOT_SUBMITTED` nghĩa là handler dừng trước khi gửi lệnh, chẳng hạn khi mô phỏng đã dừng. Với `PENDING` hoặc `UNKNOWN`, tra cứu Orion theo ID trước khi quyết định gửi yêu cầu mới.
+Sau khi lệnh qua ABAC và còn hạn mức, Gateway đăng ký nonce cùng `commandId`, ghi quyết định `replay_protection / ALLOW` và đồng bộ file audit xuống đĩa trước khi gọi handler. Nếu bước ghi audit bắt buộc lỗi, client nhận `-32005`, nonce đã được giữ và Orion chưa nhận lệnh. Sau khi handler trả về, bản ghi lớp `tool` dùng cùng ID và ghi `outcome`. Chỉ `APPLIED` xác nhận SUMO đã áp dụng. `REJECTED` hoặc `FAILED` là kết quả bridge báo về. `NOT_SUBMITTED` nghĩa là handler dừng trước khi gửi lệnh, chẳng hạn khi mô phỏng đã dừng. Với `PENDING` hoặc `UNKNOWN`, tra cứu Orion theo ID trước khi quyết định gửi yêu cầu mới.
 
 **Quan sát demo từ ba PowerShell**, cùng mở ở thư mục project.
 
@@ -221,7 +223,7 @@ $env:MCP_TOKEN = $operator
 & $py mcp_client_demo.py extend 10
 ```
 
-3. Ở C, sau yêu cầu đầu tiên, xem quyết định và kết quả gần nhất. Viewer bị chặn ở `rbac`, operator vượt trần số giây bị chặn ở `abac`. Một lệnh thực thi thành công có `rate_limit / ALLOW` rồi `tool / APPLIED` với cùng `commandId`.
+3. Ở C, sau yêu cầu đầu tiên, xem quyết định và kết quả gần nhất. Viewer bị chặn ở `rbac`, operator vượt trần số giây bị chặn ở `abac`. Một lệnh thực thi thành công có `replay_protection / ALLOW` rồi `tool / APPLIED` với cùng `commandId`.
 
 ```powershell
 $dir = '.\local-runs\audit'
@@ -275,6 +277,34 @@ Get-Content .\local-runs\audit\gateway.jsonl -Tail 80 | ForEach-Object { $_ | Co
 ```
 
 Bản ghi bị chặn có `requestId` và chưa có `commandId`. Với lệnh được nhận, có thể dùng `commandId` để đối chiếu trạng thái trong Orion theo mục 3.2.
+
+## Giai đoạn 3.4 — Chống phát lại lệnh điều khiển
+
+Mỗi lần gọi `extend 10` là một hành động mới. CLI tạo một UUID v4 ngẫu nhiên dạng chuẩn (36 ký tự, chữ thường, có dấu gạch ngang) và một Unix timestamp UTC tính theo giây. Gateway kiểm tra kiểu JSON và chấp nhận timestamp từ `now - 120` đến `now + 5`, gồm hai đầu mút theo giây. Client tùy chỉnh phải cung cấp cả hai trường. Khi gửi lại cùng hành động, dùng nguyên nonce và timestamp đã tạo. Hai Tool đọc giữ schema cũ.
+
+Sau Rate Limiting, Gateway dùng giao dịch SQLite `BEGIN IMMEDIATE` để kiểm tra và ghi khóa duy nhất gồm issuer, mã băm subject đã xác thực và nonce. Gateway giữ nonce và ID dự kiến của lệnh trước khi ghi audit cho phép điều khiển. Yêu cầu trùng nhận `-32007` cùng `commandId` gốc để tra cứu. Việc đổi số giây, timestamp hoặc cấp lại JWT cho cùng danh tính vẫn dùng khóa cũ. Yêu cầu vượt hạn mức nhận `-32006` trước bước kiểm tra trùng. Sai schema hoặc timestamp quá hạn nhận `-32602` ngay ở validation.
+
+File `local-runs/replay.sqlite3` được Git bỏ qua và được dùng lại sau khi khởi động Gateway. Mỗi lượt đăng ký dọn các mục đã hết 300 giây kể từ khi tiếp nhận. Kho giữ tối đa 8.192 mục và giới hạn file dữ liệu chính ở 8 MiB. SQLite cần thêm dung lượng tạm cho journal giao dịch. Khi kho đầy, hỏng hoặc không ghi an toàn được, Gateway chặn điều khiển với `-32008` trước Orion. Các Tool đọc vẫn hoạt động. Lỗi ghi audit, lỗi handler hoặc kết quả chưa rõ đều giữ nguyên nonce đã đăng ký.
+
+**Demo trên Windows.** Ở PowerShell A chạy Compose và bridge theo mục *Chạy trên Windows*. Ở B cấp token và khởi động Gateway như mục *Chạy Gateway và quan sát RBAC/ABAC*. Dùng phiên mô phỏng mới, operator còn ít nhất hai lượt trong cửa sổ hiện tại và đợi pha xanh còn trên 10 giây. Chạy ở B:
+
+```powershell
+$env:MCP_TOKEN = $operator
+& $py mcp_client_demo.py replay-demo 10
+```
+
+CLI in kết quả lần đầu. Chỉ khi nhận `APPLIED`, chế độ demo mới gửi có chủ đích cùng bộ tham số lần thứ hai. Kết quả mong đợi là `BLOCK (REPLAY)` kèm cùng `commandId`. Ở A chỉ có một dòng `[COMMAND]` cho ID đó. Với `PENDING`, `UNKNOWN` hoặc mất phản hồi, tra `commandId` trong Orion và audit trước khi quyết định hành động mới.
+
+Để xem các lệnh của riêng phiên này, ở PowerShell C từ thư mục project chạy đoạn sau trước và sau demo. Với phiên mới, danh sách ban đầu rỗng và kết thúc có một entity `APPLIED`.
+
+```powershell
+.\.venv\Scripts\python.exe -c "from fiware_api import Orion,TRAFFIC_ID,COMMAND_TYPE,values; o=Orion(); run=values(o.get(TRAFFIC_ID))['runId']; r=o.session.get(o.base+'/v2/entities',params={'type':COMMAND_TYPE,'q':'runId=='+run,'limit':50},timeout=3); r.raise_for_status(); print(run, [(v['id'],values(v)['commandStatus']) for v in r.json()])"
+Get-Content .\local-runs\audit\gateway.jsonl -Tail 40 | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.layer -eq 'replay_protection' } |
+    Select-Object requestId,decision,reason,code,commandId,originalCommandId | Format-List
+```
+
+**Giới hạn.** Cơ chế này nhận diện lệnh phát lại trong thời gian lưu nonce. Người có JWT bị đánh cắp vẫn có thể tạo hành động mới trong phạm vi được cấp. Nonce và timestamp không thay thế chữ ký bảo vệ nội dung request. Kho cần đồng hồ máy chủ đáng tin cậy và quyền Windows bảo vệ file SQLite. Mất hoặc khôi phục file từ bản cũ có thể làm mất dấu nonce. Giao dịch SQLite và việc điều khiển qua Orion/TraCI là hai bước riêng. Nếu Gateway dừng giữa chúng, nonce có thể đã được giữ dù lệnh chưa đến SUMO. Hệ thống không bảo đảm exactly-once khi có sự cố.
 
 ## Kiểm thử và tiến độ
 

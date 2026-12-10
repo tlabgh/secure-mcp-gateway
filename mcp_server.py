@@ -10,8 +10,9 @@ from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportS
 import uvicorn
 from audit import AuditLog, AuditMiddleware, current_audit
 from rate_limit import RateLimiter
+from replay import ReplayStore
 from security import BearerGateway, ORIGIN, authorize, signing_key
-from validation import MAX_BODY_BYTES, TOOL_ARGUMENTS, ExtensionSeconds, JunctionId, ValidatedHTTP
+from validation import MAX_BODY_BYTES, TOOL_ARGUMENTS, ExtensionSeconds, JunctionId, Nonce, UnixTimestamp, ValidatedHTTP
 from fiware_api import Orion, TRAFFIC_ID, COMMAND_TYPE, attr, values
 
 def traffic_context() -> dict:
@@ -61,7 +62,8 @@ def get_traffic_light_status(junction_id: JunctionId = "J1") -> dict:
         return {"success": False, "error": f"Khong lay duoc trang thai den: {e}"}
 
 
-def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds) -> dict:
+def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds,
+                      nonce: Nonce, timestamp: UnixTimestamp) -> dict:
     """Yeu cau keo dai pha xanh dang chay 5..15 giay; ghi lenh vao Orion, TraCI thuc thi."""
     if junction_id != "J1":
         return {"success": False, "error": "Demo chi cho phep J1"}
@@ -136,10 +138,13 @@ def validated_tool(handler):
     return tool
 
 
-def create_app(audit_log=None, *, limiter=None):
+def create_app(audit_log=None, *, limiter=None, replay_store=None):
     if limiter is None:
         limiter = RateLimiter.from_env()
-    mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[partial(authorize, limiter=limiter)],
+    if replay_store is None:
+        replay_store = ReplayStore()
+    policy = partial(authorize, limiter=limiter, replay_store=replay_store)
+    mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[policy],
                     tools=[validated_tool(handler) for handler in
                            (get_traffic_status, get_traffic_light_status, extend_green_time)])
     transport = TransportSecuritySettings(enable_dns_rebinding_protection=True,
