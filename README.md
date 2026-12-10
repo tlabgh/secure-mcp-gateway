@@ -20,6 +20,7 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 - `mcp_server.py` phục vụ ba Tool tại `http://127.0.0.1:8000/mcp` bằng Streamable HTTP (SDK 2.3.0). `mcp_client_demo.py` dùng token trong `MCP_TOKEN` cho các lệnh `list`, `status`, `light`, `extend`.
 - `security.py` xác thực từng request HTTP, kiểm RBAC theo tên Tool rồi kiểm ABAC theo ngã tư và số giây yêu cầu. CLI cấp JWT dành cho quản trị viên có khóa ký.
 - `validation.py` kiểm tra JSON-RPC và định nghĩa schema nghiêm ngặt của ba Tool. Gateway công bố cùng schema qua `tools/list` và áp dụng trước khi xét ABAC.
+- `audit.py` cấp mã yêu cầu, ghi nhật ký bảo mật JSON Lines và xoay vòng file trong `local-runs/audit/`.
 - `network/cross.sumocfg` nạp mạng đường `cross.net.xml`, luồng và loại xe `cross.rou.xml`, cảnh quan `cross.streetscape.add.xml` và góc nhìn `cross.view.xml`. Khi thiếu mạng đường, bridge gọi netconvert để sinh từ `cross.nod.xml` và `cross.edg.xml`.
 - `docker-compose.yml` giữ volume MongoDB, tách mạng nội bộ `broker` (proxy, Orion) và `database` (Orion, MongoDB). Chỉ proxy có cổng công bố trên Windows. `nginx.conf` yêu cầu chứng thư client từ CA của demo và chỉ cho phép hai subject dịch vụ. `setup_mtls.py` sinh PKI cục bộ bằng cryptography.
 - `tests/test_logic.py` kiểm tra xử lý lệnh và dữ liệu NGSI-v2. `.gitignore` quy định các file cục bộ. Báo cáo và ảnh minh chứng được lưu riêng ngoài thư mục mã nguồn.
@@ -130,7 +131,7 @@ Hai claim bắt buộc là `allowed_junctions` (mảng các mã như `J1`, khôn
 
 Gateway dùng PyJWT kiểm chữ ký HS256, thời hạn, issuer, audience và subject. Middleware SDK đối chiếu tên Tool với danh sách quyền của role trong JWT đã xác minh. Thiếu quyền bị chặn trước FIWARE. Gateway kiểm Host, chỉ nhận Origin cùng địa chỉ nếu có, xác thực cả yêu cầu khám phá Tool và từ chối header phiên trong chế độ stateless. Điểm vào chính chạy HTTP trên loopback. Middleware Tool cũng từ chối lời gọi qua SDK khi thiếu danh tính.
 
-Cơ chế cấp token là CLI cục bộ. OAuth, thu hồi từng token, chống replay, rate limiting và audit logging chưa được triển khai. Bearer token bị lộ có thể được dùng lại tới khi hết hạn.
+Cơ chế cấp token là CLI cục bộ. Bearer token bị lộ có thể được dùng lại tới khi hết hạn. OAuth, thu hồi từng token, chống replay và rate limiting chưa được triển khai.
 
 ## Giai đoạn 2.3: mạng riêng và danh tính dịch vụ
 
@@ -195,6 +196,52 @@ Remove-Variable headers
 ```
 
 Kết quả mong đợi là mã `-32602`. Chỉ lệnh đi đến bridge mới có dòng `[COMMAND]` ở A. Có thể truy vấn `commandId` qua mTLS theo mục 2.3 để đối chiếu với SUMO.
+
+## Giai đoạn 3.2 — Nhật ký bảo mật
+
+Gateway sinh một UUID riêng cho mỗi yêu cầu HTTP, kể cả yêu cầu thiếu token. Client HTTP có thể đọc UUID ở header phản hồi `X-Request-ID`. Mỗi dòng trong `local-runs/audit/gateway.jsonl` là một đối tượng JSON với `timestamp` UTC, `requestId`, `layer` và `elapsedMs` tính từ lúc Gateway nhận yêu cầu. Các lớp kiểm tra ghi `decision` là `ALLOW` hoặc `BLOCK`. Khi từ chối, bản ghi có `reason` và mã HTTP hoặc JSON-RPC nếu có.
+
+Sau khi xác thực thành công, `subject` chứa SHA-256 của claim `sub` với tiền tố `sha256:`, còn `role` lấy từ danh tính đã kiểm tra. Gateway chỉ ghi tên phương thức và Tool đã nhận diện. `arguments` chỉ xuất hiện sau khi qua schema, gồm `junction_id` và, với lệnh điều khiển, `extra_seconds`. JWT, header, body, metadata và thông báo tự do từ Orion không được đưa vào JSONL.
+
+Khi ABAC cho phép điều khiển, Gateway cấp `commandId`, ghi bản quyết định và đồng bộ file xuống đĩa trước khi gọi handler. Nếu bước ghi bắt buộc lỗi, client nhận `-32005` và Orion chưa nhận lệnh. Sau khi handler trả về, bản ghi lớp `tool` dùng cùng ID và ghi `outcome`. Chỉ `APPLIED` xác nhận SUMO đã áp dụng. `REJECTED` hoặc `FAILED` là kết quả bridge báo về. `NOT_SUBMITTED` nghĩa là handler dừng trước khi gửi lệnh, chẳng hạn khi mô phỏng đã dừng. Với `PENDING` hoặc `UNKNOWN`, tra cứu Orion theo ID trước khi quyết định gửi yêu cầu mới.
+
+**Quan sát demo từ ba PowerShell**, cùng mở ở thư mục project.
+
+1. Ở A, khởi động Compose và bridge theo mục *Chạy trên Windows*. Dùng `--delay 1` để dễ quan sát đèn xanh.
+2. Ở B, thực hiện khối lệnh cấp token và khởi động Gateway ở mục *Chạy Gateway và quan sát RBAC/ABAC*. Giữ nguyên phiên B và chạy từng lệnh dưới đây. Lệnh cuối nên chạy khi pha xanh còn ít nhất 10 giây.
+
+```powershell
+$env:MCP_TOKEN = $viewer
+& $py mcp_client_demo.py status
+& $py mcp_client_demo.py extend 10
+$env:MCP_TOKEN = $limited
+& $py mcp_client_demo.py extend 15
+$env:MCP_TOKEN = $operator
+& $py mcp_client_demo.py extend 10
+```
+
+3. Ở C, sau yêu cầu đầu tiên, xem quyết định và kết quả gần nhất. Viewer bị chặn ở `rbac`, operator vượt trần bị chặn ở `abac`. Một lệnh thực thi thành công có `abac / ALLOW` rồi `tool / APPLIED` với cùng `commandId`.
+
+```powershell
+$dir = '.\local-runs\audit'
+Get-ChildItem $dir -Filter 'gateway.jsonl*'
+Get-Content "$dir\gateway.jsonl" -Tail 16 | ForEach-Object { $_ | ConvertFrom-Json } |
+    Format-Table timestamp,layer,role,tool,decision,outcome,code,elapsedMs -AutoSize
+```
+
+Để đối chiếu một lệnh cụ thể, ở C nhập `commandId` từ kết quả client tại B. Lệnh sau tìm cả các file đã xoay vòng, lấy toàn bộ chuỗi sự kiện của yêu cầu rồi đọc entity Orion qua mTLS bằng danh tính gateway.
+
+```powershell
+$commandId = Read-Host 'Nhap commandId tu MCP Client'
+$rows = Get-ChildItem $dir -Filter 'gateway.jsonl*' | Get-Content | ForEach-Object { $_ | ConvertFrom-Json }
+$requestId = ($rows | Where-Object commandId -eq $commandId | Select-Object -First 1).requestId
+if ($requestId) { $rows | Where-Object requestId -eq $requestId | Sort-Object elapsedMs | Format-List }
+.\.venv\Scripts\python.exe -c "import sys; from fiware_api import Orion,values; d=values(Orion().get(sys.argv[1])); print({k:d.get(k) for k in ('id','commandStatus','beforeRemainingSeconds','afterRemainingSeconds','executedAtSimSecond')})" $commandId
+```
+
+Nhật ký dành cho một tiến trình Gateway, giữ file hiện tại và tối đa bốn file cũ (`.1` mới nhất), mỗi file 2 MiB, mỗi bản ghi tối đa 1 KiB. Git bỏ qua cả thư mục. Nếu ghi kết quả sau thực thi thất bại, Gateway báo lỗi ghi kèm `requestId` ở terminal và vẫn trả kết quả thực tế cho client. Khi thiếu bản ghi cuối, có thể lấy `commandId` ở bản ghi trước điều khiển để tra Orion. Nếu ghi bị ngắt giữa dòng, Gateway từ chối nối vào dòng dở. Quản trị viên có thể dừng Gateway, lưu nguyên file để đối chiếu, khắc phục dung lượng hoặc quyền ghi rồi khởi động với file hiện hành mới.
+
+File cục bộ phụ thuộc quyền truy cập Windows. Người có quyền ghi có thể sửa hoặc xóa lịch sử. Các lần truy cập Orion trực tiếp bằng chứng thư dịch vụ nằm ngoài nhật ký Gateway.
 
 ## Kiểm thử và tiến độ
 

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, PlainTextResponse
+from audit import current_audit
 
 MAX_BODY_BYTES = 64 * 1024
 JunctionId = Literal["J1"]
@@ -103,6 +104,7 @@ class ValidatedHTTP:
         try:
             body = await request.body()
         except ClientDisconnect:
+            current_audit.get().event("http_validation", decision="BLOCK", reason="client_disconnected")
             return
         request_id = None
         try:
@@ -119,6 +121,11 @@ class ValidatedHTTP:
                     request_id = message["id"]
                 error = {"code": INVALID_REQUEST, "message": "Invalid JSON-RPC envelope"}
             else:
+                audit = current_audit.get()
+                method = message.get("method")
+                if method in SPEC_CLIENT_METHODS or method in SPEC_CLIENT_NOTIFICATION_METHODS:
+                    audit.method = method
+                audit.event("http_validation", decision="ALLOW")
                 # Replay the original bounded body once; later receives still see disconnects.
                 async def replay():
                     nonlocal body
@@ -128,5 +135,6 @@ class ValidatedHTTP:
                     return await receive()
 
                 return await self.app(scope, replay, send)
+        current_audit.get().event("http_validation", decision="BLOCK", code=error["code"], reason=error["message"])
         reply = JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": error}, status_code=400)
         await reply(scope, receive, send)

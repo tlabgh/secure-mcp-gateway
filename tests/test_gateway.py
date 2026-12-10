@@ -1,17 +1,23 @@
 """Loopback HTTP tests with an instrumented Orion boundary (no Docker required)."""
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import secrets
 import socket
 import threading
+from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 import jwt
 import requests
 import uvicorn
+from audit import AuditLog
 from mcp_server import create_app
 from security import AUDIENCE, ISSUER
 from validation import MAX_BODY_BYTES
@@ -21,8 +27,11 @@ class GatewayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.key = secrets.token_urlsafe(48)
+        directory = TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.audit = AuditLog(Path(directory.name) / "gateway.jsonl")
         with patch.dict(os.environ, MCP_JWT_SECRET=cls.key):
-            app = create_app()
+            app = create_app(audit_log=cls.audit)
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         cls.url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
@@ -64,6 +73,164 @@ class GatewayTests(unittest.TestCase):
                 args["extra_seconds"] = 10
         return self.post(token, headers=headers, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})
+
+    def events(self, response):
+        request_id = response.headers["X-Request-ID"]
+        self.assertEqual(UUID(request_id).version, 4)
+        rows = map(json.loads, self.audit.path.read_text(encoding="ascii").splitlines())
+        return [r for r in rows if r["requestId"] == request_id]
+
+    @patch("mcp_server.Orion")
+    def test_audit_control_decision_precedes_creation_and_links_result(self, orion):
+        def check_before_create(entity):
+            rows = [json.loads(line) for line in self.audit.path.read_text(encoding="ascii").splitlines()]
+            self.assertEqual((rows[-1]["layer"], rows[-1]["decision"], rows[-1]["commandId"]),
+                             ("abac", "ALLOW", entity["id"]))
+
+        orion.return_value.create.side_effect = check_before_create
+        for outcome in ("APPLIED", "REJECTED", "FAILED"):
+            with self.subTest(outcome=outcome):
+                state = {"updatedAt": datetime.now(timezone.utc).isoformat(), "simulationStatus": "RUNNING",
+                         "runId": "test"}
+                orion.return_value.get.side_effect = [state, {"commandStatus": outcome}]
+                response = self.call(self.token(role="operator"), **{"X-Request-ID": "client-id"})
+                result = json.loads(response.json()["result"]["content"][0]["text"])
+                rows = self.events(response)
+                self.assertEqual([r["layer"] for r in rows],
+                                 ["authentication", "http_validation", "rbac", "arguments_validation", "abac", "tool"])
+                self.assertEqual([r["decision"] for r in rows[:-1]], ["ALLOW"] * 5)
+                self.assertNotIn("decision", rows[-1])
+                self.assertEqual((result["status"], rows[-1]["outcome"]), (outcome, outcome))
+                self.assertEqual(rows[-1]["commandId"], result["commandId"])
+                self.assertEqual(rows[-1]["arguments"], {"junction_id": "J1", "extra_seconds": 10})
+                self.assertTrue(all(r["role"] == "operator" for r in rows))
+                self.assertEqual(rows[-1]["subject"], "sha256:" + sha256(b"demo").hexdigest())
+                self.assertEqual(datetime.fromisoformat(rows[-1]["timestamp"]).utcoffset().total_seconds(), 0)
+                durations = [r["elapsedMs"] for r in rows]
+                self.assertEqual(durations, sorted(durations))
+
+    @patch("mcp_server.Orion")
+    def test_audit_blocks_and_excludes_unverified_inputs(self, orion):
+        sentinel = "PRIVATE_SENTINEL\r\n" + "X" * 500
+        token = self.token(sub=sentinel)
+        forged = self.token(key=secrets.token_urlsafe(48), sub=sentinel)
+        for response, layer, code in (
+            (self.call(forged), "authentication", 401),
+            (self.call(token), "rbac", -32003),
+            (self.call(token, name=sentinel), "arguments_validation", -32602),
+            (self.call(token, name="get_traffic_status", args={"junk": sentinel}), "arguments_validation", -32602),
+            (self.call(self.token(role="operator", max_extend_seconds=8)), "abac", -32004),
+            (self.post(token, data=b'{"PRIVATE_SENTINEL"'), "http_validation", -32700),
+            (self.post(token, json=[]), "http_validation", -32600),
+            (self.post(token, data=b"x" * (MAX_BODY_BYTES + 1)), "http_validation", 413),
+            (self.call(token, **{"Content-Type": "text/plain"}), "http_validation", 415),
+            (self.call(token, **{"Host": "example.invalid"}), "http_validation", 421),
+        ):
+            with self.subTest(layer=layer, code=code):
+                rows = self.events(response)
+                block = rows[-1]
+                self.assertEqual((block["decision"], block["layer"], block["code"]), ("BLOCK", layer, code))
+                self.assertTrue(block["reason"])
+                self.assertNotIn("commandId", block)
+                if layer != "abac":
+                    self.assertNotIn("arguments", block)
+                if layer == "authentication":
+                    self.assertNotIn("subject", block)
+                    self.assertNotIn("role", block)
+                if layer == "rbac":
+                    self.assertEqual(block["subject"], "sha256:" + sha256(sentinel.encode()).hexdigest())
+        orion.assert_not_called()
+        lines = self.audit.path.read_text(encoding="ascii")
+        for secret in (token, forged, self.key, "PRIVATE_SENTINEL", "Authorization", "Bearer "):
+            self.assertNotIn(secret, lines)
+        self.assertTrue(all(len(line) < 1024 for line in lines.splitlines()))
+
+    @patch("mcp_server.Orion")
+    def test_audit_durable_write_failure_blocks_before_orion(self, orion):
+        with patch("audit.os.fsync", side_effect=OSError("disk unavailable")), self.assertLogs("audit", "ERROR"):
+            response = self.call(self.token(role="operator"))
+        self.assertEqual(response.json()["error"]["code"], -32005)
+        self.assertEqual(self.events(response)[-1]["decision"], "BLOCK")
+        orion.assert_not_called()
+
+    @patch("mcp_server.Orion")
+    def test_audit_incomplete_line_blocks_control_without_overwriting_evidence(self, orion):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "gateway.jsonl"
+            partial = b'{"timestamp":'
+            path.write_bytes(partial)
+            with patch.object(self.audit, "path", path), self.assertLogs("audit", "ERROR"):
+                response = self.call(self.token(role="operator"))
+            self.assertEqual(response.json()["error"]["code"], -32005)
+            self.assertEqual(path.read_bytes(), partial)
+        orion.assert_not_called()
+
+    @patch("mcp_server.Orion")
+    def test_audit_result_write_failure_preserves_applied_and_id(self, orion):
+        write = self.audit.write
+
+        def fail_result(record, **options):
+            if record["layer"] == "tool":
+                raise OSError("PRIVATE_ERROR")
+            write(record, **options)
+
+        state = {"updatedAt": datetime.now(timezone.utc).isoformat(), "simulationStatus": "RUNNING", "runId": "test"}
+        orion.return_value.get.side_effect = [state, {"commandStatus": "APPLIED"}]
+        with patch.object(self.audit, "write", side_effect=fail_result), self.assertLogs("audit", "ERROR") as messages:
+            response = self.call(self.token(role="operator"))
+        result = json.loads(response.json()["result"]["content"][0]["text"])
+        self.assertTrue(result["success"])
+        self.assertEqual(result["status"], "APPLIED")
+        self.assertEqual(self.events(response)[-1]["commandId"], result["commandId"])
+        self.assertIn(response.headers["X-Request-ID"], messages.output[0])
+        self.assertNotIn("PRIVATE_ERROR", messages.output[0])
+        orion.return_value.create.assert_called_once()
+
+    @patch("mcp_server.Orion")
+    def test_audit_unknown_after_command_submission(self, orion):
+        state = {"updatedAt": datetime.now(timezone.utc).isoformat(), "simulationStatus": "RUNNING", "runId": "test"}
+        orion.return_value.get.side_effect = [state, requests.ConnectionError("PRIVATE_ERROR")]
+        response = self.call(self.token(role="operator"))
+        result = json.loads(response.json()["result"]["content"][0]["text"])
+        self.assertEqual((result["status"], self.events(response)[-1]["outcome"]), ("UNKNOWN", "UNKNOWN"))
+        self.assertEqual(result["commandId"], orion.return_value.create.call_args.args[0]["id"])
+
+    @patch("mcp_server.Orion")
+    def test_audit_concurrent_read_requests_keep_distinct_identities(self, orion):
+        orion.return_value.get.return_value = {}
+        subjects = ["reader-1", "reader-2", "reader-3"]
+
+        def read(subject):
+            return self.call(self.token(sub=subject), "get_traffic_status", {})
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            responses = list(pool.map(read, subjects))
+        self.assertEqual(len({r.headers["X-Request-ID"] for r in responses}), 3)
+        for subject, response in zip(subjects, responses):
+            rows = self.events(response)
+            self.assertTrue(all(r["subject"] == "sha256:" + sha256(subject.encode()).hexdigest() for r in rows))
+            self.assertEqual((rows[-1]["outcome"], rows[-1]["arguments"]), ("SUCCESS", {"junction_id": "J1"}))
+
+    def test_audit_size_rotation_and_retention(self):
+        with TemporaryDirectory() as directory:
+            store = AuditLog(Path(directory) / "test.jsonl", max_bytes=18, backups=2)
+            for i in range(12):
+                store.write({"i": i})
+            with self.assertRaises(ValueError):
+                store.write({"too_large": "x" * 1024})
+            files = sorted(Path(directory).iterdir())
+            self.assertEqual([p.name for p in files], ["test.jsonl", "test.jsonl.1", "test.jsonl.2"])
+            retained = []
+            for path in reversed(files):
+                self.assertLessEqual(path.stat().st_size, 18)
+                retained.extend(json.loads(line)["i"] for line in path.read_text().splitlines())
+            self.assertEqual(retained, list(range(6, 12)))
+
+    def test_audit_records_protocol_rejection(self):
+        response = self.post(self.token(), json={"jsonrpc": "2.0", "id": 1, "method": "unsupported"})
+        error = response.json()["error"]
+        block = self.events(response)[-1]
+        self.assertEqual((block["layer"], block["decision"], block["code"]), ("protocol", "BLOCK", error["code"]))
 
     @patch("mcp_server.Orion")
     def test_invalid_credentials_never_reach_orion(self, orion):

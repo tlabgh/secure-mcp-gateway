@@ -37,6 +37,9 @@ async def main():
         try:
             result = await client.call_tool(name, params)
         except MCPError as exc:
+            if exc.code == -32005:
+                print("[MCP] BLOCK: required control audit unavailable", file=sys.stderr)
+                return 1
             if exc.code == -32602:
                 print(f"[MCP] Invalid request: {exc.message}", file=sys.stderr)
                 return 1

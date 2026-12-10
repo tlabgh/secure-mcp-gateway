@@ -1,13 +1,14 @@
 """Authenticated Streamable HTTP gateway for the J1 simulation."""
 from __future__ import annotations
 from datetime import datetime, timezone
+from functools import wraps
 import time
-import uuid
 import requests
 from mcp.server import MCPServer
 from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
 import uvicorn
+from audit import AuditLog, AuditMiddleware, current_audit
 from security import BearerGateway, ORIGIN, authorize, signing_key
 from validation import MAX_BODY_BYTES, TOOL_ARGUMENTS, ExtensionSeconds, JunctionId, ValidatedHTTP
 from fiware_api import Orion, TRAFFIC_ID, COMMAND_TYPE, attr, values
@@ -65,6 +66,7 @@ def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds) 
         return {"success": False, "error": "Demo chi cho phep J1"}
     if type(extra_seconds) is not int or not (5 <= extra_seconds <= 15):
         return {"success": False, "error": "extra_seconds phai la so nguyen trong khoang 5..15"}
+    command_id = None
     try:
         d = traffic_context()
         if not d["simulationLikelyActive"]:
@@ -72,7 +74,9 @@ def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds) 
         run_id = d.get("runId")
         if not run_id:
             return {"success": False, "error": "Khong co runId cua phien SUMO"}
-        command_id = f"urn:ngsi-ld:TrafficLightCommand:{uuid.uuid4()}"
+        command_id = current_audit.get().command_id
+        if command_id is None:
+            raise RuntimeError("Missing audited command ID")
         command = {
             "id": command_id,
             "type": COMMAND_TYPE,
@@ -103,11 +107,30 @@ def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds) 
         return {"success": False, "status": "PENDING", "commandId": command_id,
                 "message": "Chua nhan duoc xac nhan trong 12 giay; khong duoc coi la da thuc thi."}
     except requests.RequestException as e:
+        if command_id is not None:
+            return {"success": False, "status": "UNKNOWN", "commandId": command_id,
+                    "message": "Chua xac nhan ket qua. Doi chieu commandId trong Orion truoc khi thu lai."}
         return {"success": False, "error": f"Loi API FIWARE: {e}"}
 
 
 def validated_tool(handler):
-    tool = Tool.from_function(handler)
+    @wraps(handler)
+    def audited_handler(*args, **kwargs):
+        audit = current_audit.get()
+        try:
+            data = handler(*args, **kwargs)
+        except Exception:
+            audit.event("tool", outcome="UNKNOWN" if audit.command_id else "ERROR", reason="handler_error")
+            raise
+        if audit.command_id:
+            status = data.get("status")
+            outcome = status if status in ("APPLIED", "REJECTED", "FAILED", "PENDING", "UNKNOWN") else "NOT_SUBMITTED"
+        else:
+            outcome = "SUCCESS" if data.get("success") is True else "ERROR"
+        audit.event("tool", outcome=outcome)
+        return data
+
+    tool = Tool.from_function(audited_handler)
     tool.parameters = TOOL_ARGUMENTS[tool.name].model_json_schema()
     return tool
 
@@ -117,12 +140,13 @@ mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[authorize],
                        (get_traffic_status, get_traffic_light_status, extend_green_time)])
 
 
-def create_app():
+def create_app(audit_log=None):
     transport = TransportSecuritySettings(enable_dns_rebinding_protection=True,
                                           allowed_hosts=["127.0.0.1:8000"], allowed_origins=[ORIGIN])
     app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=transport)
-    return BearerGateway(RequestBodyLimitMiddleware(ValidatedHTTP(app), MAX_BODY_BYTES), signing_key())
+    gateway = BearerGateway(RequestBodyLimitMiddleware(ValidatedHTTP(app), MAX_BODY_BYTES), signing_key())
+    return AuditMiddleware(gateway, audit_log if audit_log is not None else AuditLog())
 
 
 if __name__ == "__main__":
-    uvicorn.run(create_app(), host="127.0.0.1", port=8000, proxy_headers=False)
+    uvicorn.run(create_app(), host="127.0.0.1", port=8000, proxy_headers=False, access_log=False)
