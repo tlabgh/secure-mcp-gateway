@@ -2,6 +2,8 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const icons = {
+  sun: "M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l1.5 1.5 M17.5 17.5 19 19 M5 19l1.5-1.5 M17.5 6.5 19 5",
+  moon: "M20 14.5A8.7 8.7 0 0 1 9.5 4 8.8 8.8 0 1 0 20 14.5Z",
   key: "M14 3a5 5 0 1 1-4 8L4 17v3h3v-2h3l3-3 M16 7h.01",
   refresh: "M20 7v5h-5 M4 17v-5h5 M6 8a7 7 0 0 1 12-2l2 3 M4 15l2 3a7 7 0 0 0 12-2",
   car: "M3 15v-4l2-1 2-5h10l2 5 2 1v6H3z M5 10h14 M6 14h2 M16 14h2 M5 17v2 M19 17v2",
@@ -295,10 +297,26 @@ const directions = [
   ["Nam", 9, 0, 1],
   ["Tây", 13, -1, 0]
 ];
-const colors = { g: "#6fe3b1", y: "#ffd078", r: "#ff797c" };
+const signalNames = { g: "xanh", y: "vàng", r: "đỏ", "?": "—" };
+const mapPalettes = {
+  dark: {
+    ground: "#142126", grid: "#1c2b30", park: "#20332f", block: "#213037", outline: "#30413f",
+    tree: "#345347", roof: "#293a40", curb: "#526168", road: "#29343c", divider: "#afa276",
+    arrow: "#a6b4b9", crossing: "#a7b4b7", stop: "#ccd1ca", box: "#55656a",
+    housing: "#0e191f", label: "#172329", ink: "#c2d0d2",
+    signals: { g: "#6fe3b1", y: "#ffd078", r: "#ff797c", "?": "#819098" }
+  },
+  light: {
+    ground: "#f2f5f4", grid: "#dce2e2", park: "#e0ebe2", block: "#e4e8eb", outline: "#bac4c6",
+    tree: "#a3baa9", roof: "#c5cdd2", curb: "#43525b", road: "#63727b", divider: "#ffedb6",
+    arrow: "#ffffff", crossing: "#ffffff", stop: "#ffffff", box: "#e3eaed",
+    housing: "#ffffff", label: "#ffffff", ink: "#18252d",
+    signals: { g: "#086044", y: "#7a5000", r: "#992c30", "?": "#45545c" }
+  }
+};
 function signal(i) {
   const v = light.trafficLightState?.[i]?.toLowerCase();
-  return Object.hasOwn(colors, v) ? v : "?";
+  return Object.hasOwn(signalNames, v) ? v : "?";
 }
 function render() {
   for (const [id, v] of Object.entries({
@@ -317,9 +335,8 @@ function render() {
   );
   $("map-time").textContent =
     "t = " + fmt(t) + " s" + (lastRead ? " · " + new Date(lastRead).toLocaleTimeString("vi-VN") : "");
-  const names = { g: "xanh", y: "vàng", r: "đỏ", "?": "—" };
   $("directions").textContent = light.trafficLightState
-    ? directions.map(([n, i]) => n + " " + names[signal(i)]).join(" · ")
+    ? directions.map(([n, i]) => n + " " + signalNames[signal(i)]).join(" · ")
     : "Chờ trạng thái đèn";
   drawMap();
 }
@@ -328,6 +345,8 @@ function drawMap() {
     w = c.clientWidth,
     h = c.clientHeight;
   if (!w || !h) return;
+  const isLight = document.documentElement.dataset.theme === "light";
+  const palette = isLight ? mapPalettes.light : mapPalettes.dark;
   const scale = window.devicePixelRatio || 1;
   c.width = Math.round(w * scale);
   c.height = Math.round(h * scale);
@@ -350,9 +369,9 @@ function drawMap() {
     g.stroke();
     g.setLineDash([]);
   }
-  rect(0, 0, w, h, "#142126");
-  for (let xx = x % 25; xx < w; xx += 25) line(xx, 0, xx, h, "#1c2b30");
-  for (let yy = y % 25; yy < h; yy += 25) line(0, yy, w, yy, "#1c2b30");
+  rect(0, 0, w, h, palette.ground);
+  for (let xx = x % 25; xx < w; xx += 25) line(xx, 0, xx, h, palette.grid);
+  for (let yy = y % 25; yy < h; yy += 25) line(0, yy, w, yy, palette.grid);
   g.save();
   g.translate(x, y);
   // Fixed cartographic background; dots at the four stop lines come from J1 straight-link indices.
@@ -365,8 +384,8 @@ function drawMap() {
         for (let row = 0; row < Math.ceil(h / 110); row++) {
           const xx = margin + col * 75,
             yy = margin + row * 50;
-          g.fillStyle = (col + row) % 3 === 0 ? "#20332f" : "#213037";
-          g.strokeStyle = "#30413f";
+          g.fillStyle = (col + row) % 3 === 0 ? palette.park : palette.block;
+          g.strokeStyle = palette.outline;
           g.beginPath();
           g.roundRect(xx, yy, 64, 38, 5);
           g.fill();
@@ -375,46 +394,47 @@ function drawMap() {
             for (let i = 0; i < 3; i++) {
               g.beginPath();
               g.arc(xx + 12 + 16 * i, yy + 16 + (i % 2) * 7, 5, 0, 2 * Math.PI);
-              g.fillStyle = "#345347";
+              g.fillStyle = palette.tree;
               g.fill();
             }
           } else {
-            rect(xx + 6, yy + 6, 32, 22, "#293a40");
-            rect(xx + 41, yy + 6, 15, 14, "#293a40");
+            rect(xx + 6, yy + 6, 32, 22, palette.roof);
+            rect(xx + 41, yy + 6, 15, 14, palette.roof);
           }
         }
       g.restore();
     }
-  rect(-w, -road - 4, w * 2, 2 * road + 8, "#526168");
-  rect(-road - 4, -h, 2 * road + 8, h * 2, "#526168");
-  rect(-w, -road, w * 2, 2 * road, "#29343c");
-  rect(-road, -h, 2 * road, h * 2, "#29343c");
+  rect(-w, -road - 4, w * 2, 2 * road + 8, palette.curb);
+  rect(-road - 4, -h, 2 * road + 8, h * 2, palette.curb);
+  rect(-w, -road, w * 2, 2 * road, palette.road);
+  rect(-road, -h, 2 * road, h * 2, palette.road);
   for (let d = 0; d < 4; d++) {
     g.save();
     g.rotate((d * Math.PI) / 2);
     const edge = d % 2 ? -w / 2 : -h / 2;
-    line(-2, edge, -2, -road - 21, "#afa276", 1.3);
-    line(2, edge, 2, -road - 21, "#afa276", 1.3);
+    line(-2, edge, -2, -road - 21, palette.divider, 1.3);
+    line(2, edge, 2, -road - 21, palette.divider, 1.3);
     for (const direction of [-1, 1]) {
       const lane = -direction * road * 0.5, center = -road - 33;
       const tip = center + direction * 5;
-      line(lane, center - direction * 5, lane, tip, "#a6b4b9", 1.5);
-      line(lane - 4, center, lane, tip, "#a6b4b9", 1.5);
-      line(lane + 4, center, lane, tip, "#a6b4b9", 1.5);
+      line(lane, center - direction * 5, lane, tip, palette.arrow, 1.5);
+      line(lane - 4, center, lane, tip, palette.arrow, 1.5);
+      line(lane + 4, center, lane, tip, palette.arrow, 1.5);
     }
-    for (let i = -road + 3; i < road - 2; i += 7) rect(i, -road - 10, 3.8, 9, "#a7b4b7");
-    line(-road + 2, -road - 14, -4, -road - 14, "#ccd1ca", 2);
+    for (let i = -road + 3; i < road - 2; i += 7) rect(i, -road - 10, 3.8, 9, palette.crossing);
+    line(-road + 2, -road - 14, -4, -road - 14, palette.stop, 2);
     g.restore();
   }
-  g.strokeStyle = "#55656a";
+  g.strokeStyle = palette.box;
   g.setLineDash([3, 5]);
   g.strokeRect(-road + 3, -road + 3, 2 * road - 6, 2 * road - 6);
   g.setLineDash([]);
   for (const [label, i, dx, dy] of directions) {
     const lx = dx * (road + 17) + dy * (road + 5),
       ly = dy * (road + 17) - dx * (road + 5),
-      color = colors[signal(i)] || "#819098";
-    g.fillStyle = "#0e191f";
+      state = signal(i),
+      color = palette.signals[state];
+    g.fillStyle = palette.housing;
     g.strokeStyle = color;
     g.lineWidth = 1.5;
     g.beginPath();
@@ -428,14 +448,42 @@ function drawMap() {
     g.font = "600 11px Segoe UI, sans-serif";
     g.textAlign = "center";
     g.textBaseline = "middle";
-    const tx = dx * (w * 0.5 - 28),
+    const caption = isLight ? label + " · " + signalNames[state] : label;
+    const halfWidth = isLight ? Math.ceil(g.measureText(caption).width / 2) + 6 : 19;
+    const tx = dx * (w * 0.5 - halfWidth - 9),
       ty = dy * (h * 0.5 - 17);
-    rect(tx - 19, ty - 8, 38, 16, "#172329");
-    g.fillStyle = "#c2d0d2";
-    g.fillText(label, tx, ty);
+    rect(tx - halfWidth, ty - 8, halfWidth * 2, 16, palette.label);
+    g.fillStyle = palette.ink;
+    g.fillText(caption, tx, ty);
   }
   g.restore();
 }
+const themeKey = "junction.theme";
+function applyTheme(value) {
+  const theme = value === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = theme;
+  const hint = theme === "light" ? "Chuyển sang giao diện tối" : "Chuyển sang giao diện sáng";
+  $("theme-toggle").title = hint;
+  $("theme-toggle").setAttribute("aria-label", hint);
+  document.querySelector('meta[name="theme-color"]').content = theme === "light" ? "#ffffff" : "#0d1419";
+  drawMap();
+}
+let savedTheme;
+try {
+  savedTheme = localStorage.getItem(themeKey);
+} catch {
+  // The dashboard also works when the browser disables storage.
+}
+applyTheme(savedTheme);
+$("theme-toggle").onclick = () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  applyTheme(next);
+  try {
+    localStorage.setItem(themeKey, next);
+  } catch {
+    // The selected theme still applies to the current document.
+  }
+};
 new ResizeObserver(drawMap).observe($("map"));
 api("session")
   .then((s) => {
