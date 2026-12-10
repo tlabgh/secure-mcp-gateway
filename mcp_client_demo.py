@@ -9,6 +9,7 @@ import httpx2
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
+from rate_limit import RATE_LIMIT_CODE
 
 URL = "http://127.0.0.1:8000/mcp"
 
@@ -37,6 +38,10 @@ async def main():
         try:
             result = await client.call_tool(name, params)
         except MCPError as exc:
+            if exc.code == RATE_LIMIT_CODE:
+                print(f"[MCP] BLOCK (RATE_LIMIT): {exc.data['reason']}, "
+                      f"retryAfterSeconds={exc.data['retryAfterSeconds']}", file=sys.stderr)
+                return 1
             if exc.code == -32005:
                 print("[MCP] BLOCK: required control audit unavailable", file=sys.stderr)
                 return 1

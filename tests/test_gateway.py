@@ -11,7 +11,7 @@ import threading
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import jwt
@@ -19,6 +19,8 @@ import requests
 import uvicorn
 from audit import AuditLog
 from mcp_server import create_app
+from mcp.shared.exceptions import MCPError
+from rate_limit import RATE_LIMIT_CODE, RateLimiter
 from security import AUDIENCE, ISSUER
 from validation import MAX_BODY_BYTES
 
@@ -30,8 +32,10 @@ class GatewayTests(unittest.TestCase):
         directory = TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.audit = AuditLog(Path(directory.name) / "gateway.jsonl")
+        cls.clock = Mock(return_value=0.0)
+        limiter = RateLimiter(clock=cls.clock, read_limit=2)
         with patch.dict(os.environ, MCP_JWT_SECRET=cls.key):
-            app = create_app(audit_log=cls.audit)
+            app = create_app(audit_log=cls.audit, limiter=limiter)
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         cls.url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
@@ -50,6 +54,10 @@ class GatewayTests(unittest.TestCase):
             if not worker.is_alive() or time.monotonic() >= deadline:
                 raise RuntimeError("Gateway did not start")
             time.sleep(.02)
+
+    def setUp(self):
+        # A fresh window for each HTTP test on the same long-lived server.
+        self.clock.return_value += 61
 
     def token(self, key=None, alg="HS256", omit=None, **changes):
         claims = {"sub": "demo", "iss": ISSUER, "aud": AUDIENCE, "exp": int(time.time()) + 300,
@@ -85,7 +93,7 @@ class GatewayTests(unittest.TestCase):
         def check_before_create(entity):
             rows = [json.loads(line) for line in self.audit.path.read_text(encoding="ascii").splitlines()]
             self.assertEqual((rows[-1]["layer"], rows[-1]["decision"], rows[-1]["commandId"]),
-                             ("abac", "ALLOW", entity["id"]))
+                             ("rate_limit", "ALLOW", entity["id"]))
 
         orion.return_value.create.side_effect = check_before_create
         for outcome in ("APPLIED", "REJECTED", "FAILED"):
@@ -97,8 +105,9 @@ class GatewayTests(unittest.TestCase):
                 result = json.loads(response.json()["result"]["content"][0]["text"])
                 rows = self.events(response)
                 self.assertEqual([r["layer"] for r in rows],
-                                 ["authentication", "http_validation", "rbac", "arguments_validation", "abac", "tool"])
-                self.assertEqual([r["decision"] for r in rows[:-1]], ["ALLOW"] * 5)
+                                 ["authentication", "http_validation", "rbac", "arguments_validation", "abac",
+                                  "rate_limit", "tool"])
+                self.assertEqual([r["decision"] for r in rows[:-1]], ["ALLOW"] * 6)
                 self.assertNotIn("decision", rows[-1])
                 self.assertEqual((result["status"], rows[-1]["outcome"]), (outcome, outcome))
                 self.assertEqual(rows[-1]["commandId"], result["commandId"])
@@ -231,6 +240,79 @@ class GatewayTests(unittest.TestCase):
         error = response.json()["error"]
         block = self.events(response)[-1]
         self.assertEqual((block["layer"], block["decision"], block["code"]), ("protocol", "BLOCK", error["code"]))
+
+    @patch("mcp_server.Orion")
+    def test_shared_read_window_across_tokens_and_discovery(self, orion):
+        first, renewed = self.token(jti="first"), self.token(jti="renewed")
+        self.assertNotEqual(first, renewed)
+        orion.return_value.get.return_value = {}
+        for token, name in ((first, "get_traffic_status"), (renewed, "get_traffic_light_status")):
+            self.assertIn("result", self.call(token, name).json())
+        orion.reset_mock()
+        self.clock.return_value += 59.25
+        response = self.call(renewed, "get_traffic_status")
+        self.assertEqual(response.status_code, 200)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], RATE_LIMIT_CODE)
+        self.assertEqual(error["data"], {"reason": "read_per_identity", "retryAfterSeconds": 1})
+        event = self.events(response)[-1]
+        self.assertEqual((event["decision"], event["layer"], event["reason"], event["retryAfterSeconds"]),
+                         ("BLOCK", "rate_limit", "read_per_identity", 1))
+        self.assertEqual(event["subject"], "sha256:" + sha256(b"demo").hexdigest())
+        self.assertEqual((event["role"], event["tool"]), ("viewer", "get_traffic_status"))
+        init = self.post(renewed, json={"jsonrpc": "2.0", "id": 8, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}})
+        self.assertIn("result", init.json())
+        notice = self.post(renewed, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(notice.status_code, 202)
+        listed = self.post(renewed, json={"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
+        self.assertEqual(len(listed.json()["result"]["tools"]), 3)
+        orion.assert_not_called()
+        self.clock.return_value += .75
+        self.assertIn("result", self.call(renewed, "get_traffic_light_status").json())
+
+    @patch("mcp_server.Orion")
+    def test_control_quota_charges_admissions_only_and_blocks_before_orion(self, orion):
+        operator = self.token(role="operator")
+        for response, expected in ((self.call(self.token()), -32003),
+                                   (self.call(operator, args={"junction_id": "J1", "extra_seconds": True}), -32602),
+                                   (self.call(self.token(role="operator", allowed_junctions=[])), -32004)):
+            self.assertEqual(response.json()["error"]["code"], expected)
+        orion.assert_not_called()
+        for status in ("REJECTED", "UNKNOWN", "APPLIED"):
+            state = {"updatedAt": datetime.now(timezone.utc).isoformat(), "runId": "test", "simulationStatus": "RUNNING"}
+            result = requests.ConnectionError() if status == "UNKNOWN" else {"commandStatus": status}
+            orion.return_value.get.side_effect = [state, result]
+            reply = self.call(operator)
+            self.assertEqual(self.events(reply)[-1]["outcome"], status)
+        self.assertEqual(orion.return_value.create.call_count, 3)
+        orion.reset_mock()
+        denied = self.call(self.token(role="operator", jti="renewed"))
+        self.assertEqual(denied.json()["error"]["data"], {"reason": "control_per_identity", "retryAfterSeconds": 60})
+        rows = self.events(denied)
+        self.assertEqual(rows[-1]["code"], RATE_LIMIT_CODE)
+        self.assertFalse(any("commandId" in r or r["layer"] == "tool" for r in rows))
+        orion.assert_not_called()
+
+    @patch("mcp_server.Orion")
+    def test_concurrent_http_control_shares_junction_quota(self, orion):
+        orion.return_value.get.return_value = {"simulationStatus": "STOPPED"}
+        subjects = ["alice", "bob", "carol"] * 3
+        barrier = threading.Barrier(len(subjects))
+
+        def submit(subject):
+            token = self.token(sub=subject, role="operator")
+            barrier.wait(timeout=5)
+            return self.call(token)
+
+        with ThreadPoolExecutor(max_workers=len(subjects)) as pool:
+            replies = list(pool.map(submit, subjects))
+        accepted = [r for r in replies if "result" in r.json()]
+        denied = [r.json()["error"] for r in replies if "error" in r.json()]
+        self.assertEqual((len(accepted), len(denied)), (6, 3))
+        self.assertTrue(all(e["code"] == RATE_LIMIT_CODE and e["data"]["reason"] == "control_j1" for e in denied))
+        self.assertEqual(orion.call_count, 6)
+        orion.return_value.create.assert_not_called()
 
     @patch("mcp_server.Orion")
     def test_invalid_credentials_never_reach_orion(self, orion):
@@ -413,6 +495,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(orion.return_value.create.call_args.args[0]["extraSeconds"]["value"], amount)
         self.assertEqual(orion.return_value.create.call_count, 2)
 
+
     @patch("mcp_server.Orion")
     def test_operator_at_signed_limit(self, orion):
         state = {"updatedAt": datetime.now(timezone.utc).isoformat(), "simulationStatus": "RUNNING", "runId": "test"}
@@ -427,3 +510,89 @@ class GatewayTests(unittest.TestCase):
                 command = orion.return_value.create.call_args.args[0]
                 self.assertEqual(command["extraSeconds"]["value"], limit)
         self.assertEqual(orion.return_value.create.call_count, 2)
+
+
+class RateLimiterTests(unittest.TestCase):
+    def test_default_reads_and_exact_sliding_boundary(self):
+        clock = Mock(return_value=0.)
+        limiter = RateLimiter(clock=clock)
+        for instant in range(60):
+            clock.return_value = float(instant)
+            limiter.admit("issuer", "same", control=False)
+        with self.assertRaises(MCPError) as denied:
+            limiter.admit("issuer", "same", control=False)
+        self.assertEqual(denied.exception.data["retryAfterSeconds"], 1)
+        clock.return_value = 60.
+        limiter.admit("issuer", "same", control=False)
+        with self.assertRaises(MCPError):
+            limiter.admit("issuer", "same", control=False)
+
+    def test_control_quota_denial_is_atomic_across_both_windows(self):
+        clock = Mock(return_value=0.)
+        limiter = RateLimiter(clock=clock, control_limit=2, junction_limit=3)
+
+        def admit(subject):
+            limiter.admit("issuer", subject, control=True)
+
+        admit("alice")
+        clock.return_value = 10.
+        admit("alice")
+        with self.assertRaises(MCPError) as personal:
+            admit("alice")
+        self.assertEqual(personal.exception.data["reason"], "control_per_identity")
+        clock.return_value = 20.
+        admit("bob")
+        with self.assertRaises(MCPError) as shared:
+            admit("bob")
+        self.assertEqual(shared.exception.data, {"reason": "control_j1", "retryAfterSeconds": 40})
+        clock.return_value = 60.
+        admit("bob")
+        with self.assertRaises(MCPError) as both:
+            admit("bob")
+        self.assertEqual(both.exception.data["retryAfterSeconds"], 20)
+
+    def test_bounded_state_preserves_live_identities_and_reclaims_expired_entries(self):
+        clock = Mock(return_value=0.)
+        limiter = RateLimiter(clock=clock, max_events=2, read_limit=1, junction_limit=1, control_limit=1)
+        limiter.admit("issuer-a", "same", control=False)
+        clock.return_value = 1.
+        limiter.admit("issuer-b", "same", control=False)
+        with self.assertRaises(MCPError) as full:
+            limiter.admit("issuer-a", "new", control=False)
+        self.assertEqual(full.exception.data, {"reason": "limiter_capacity", "retryAfterSeconds": 59})
+        clock.return_value = 60.
+        limiter.admit("issuer-a", "new", control=False)
+        with self.assertRaises(MCPError):
+            limiter.admit("issuer-b", "same", control=False)
+        clock.return_value = 121.
+        limiter.admit("issuer-a", "fresh", control=False)
+        self.assertEqual(len(limiter._personal), 1)
+
+    def test_concurrent_personal_quota(self):
+        limiter = RateLimiter(clock=lambda: 0.)
+        barrier = threading.Barrier(10)
+
+        def submit(_):
+            barrier.wait(timeout=5)
+            try:
+                limiter.admit("issuer", "operator", control=True)
+            except MCPError as exc:
+                self.assertEqual(exc.data["reason"], "control_per_identity")
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            self.assertEqual(sum(pool.map(submit, range(10))), 3)
+
+    def test_server_configuration_validation(self):
+        with patch.dict(os.environ, MCP_RATE_READ_LIMIT="2", MCP_RATE_CONTROL_LIMIT="1",
+                        MCP_RATE_JUNCTION_LIMIT="4", MCP_RATE_WINDOW_SECONDS="9"):
+            limiter = RateLimiter.from_env()
+            self.assertEqual((limiter.read_limit, limiter.control_limit, limiter.junction_limit, limiter.window),
+                             (2, 1, 4, 9))
+            for variable, value in (("MCP_RATE_READ_LIMIT", "0"), ("MCP_RATE_CONTROL_LIMIT", "-1"),
+                                    ("MCP_RATE_JUNCTION_LIMIT", "20000"), ("MCP_RATE_WINDOW_SECONDS", "1.5"),
+                                    ("MCP_RATE_WINDOW_SECONDS", "90000"), ("MCP_RATE_READ_LIMIT", "")):
+                with self.subTest(variable=variable, value=value), patch.dict(os.environ, {variable: value}):
+                    with self.assertRaises(ValueError):
+                        RateLimiter.from_env()

@@ -72,7 +72,8 @@ class RequestAudit:
         self.subject = "sha256:" + sha256(principal.subject.encode("utf-8", "surrogatepass")).hexdigest()
         self.role = principal.role
 
-    def event(self, layer, *, decision=None, code=None, reason=None, outcome=None, durable=False):
+    def event(self, layer, *, decision=None, code=None, reason=None, outcome=None, durable=False,
+              retry_after_seconds=None):
         """Call sites supply fixed reasons, validated business fields and known outcomes only."""
         self.blocked |= decision == "BLOCK"
         record = {
@@ -81,6 +82,7 @@ class RequestAudit:
             "layer": layer, "decision": decision, "code": code, "reason": reason, "outcome": outcome,
             "subject": self.subject, "role": self.role, "method": self.method,
             "tool": self.tool, "arguments": self.arguments, "commandId": self.command_id,
+            "retryAfterSeconds": retry_after_seconds,
         }
         try:
             self.log.write({k: v for k, v in record.items() if v is not None}, durable=durable)

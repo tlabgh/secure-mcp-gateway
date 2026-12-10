@@ -22,6 +22,7 @@ PERMISSIONS = {"viewer": READ_TOOLS, "operator": READ_TOOLS | {"extend_green_tim
 
 @dataclass(frozen=True)
 class Identity:
+    issuer: str
     subject: str
     role: str
     allowed_junctions: frozenset[str]
@@ -54,7 +55,7 @@ def verify(token, key):
     role = claims["role"]
     if type(limit) is not int or not (limit == 0 if role == "viewer" else 5 <= limit <= 15):
         raise jwt.InvalidTokenError("Invalid extension limit")
-    return Identity(claims["sub"], role, frozenset(junctions), limit)
+    return Identity(claims["iss"], claims["sub"], role, frozenset(junctions), limit)
 
 
 class BearerGateway:
@@ -106,7 +107,7 @@ def check_attributes(principal, arguments):
         raise MCPError(code=-32004, message="Extension outside permitted range")
 
 
-def authorize_tool_call(principal, params, audit):
+def authorize_tool_call(principal, params, audit, limiter):
     name = params.get("name")
     layer = "arguments_validation"
     try:
@@ -122,27 +123,34 @@ def authorize_tool_call(principal, params, audit):
         audit.event(layer, decision="ALLOW")
         layer = "abac"
         check_attributes(principal, arguments)
+        audit.event(layer, decision="ALLOW")
     except MCPError as exc:
         # These policy functions return only static messages and known contract field names.
         audit.event(layer, decision="BLOCK", code=exc.code, reason=exc.message)
         raise
 
     control = isinstance(arguments, ExtendArguments)
+    try:
+        limiter.admit(principal.issuer, principal.subject, control=control)
+    except MCPError as exc:
+        audit.event("rate_limit", decision="BLOCK", code=exc.code, reason=exc.data["reason"],
+                    retry_after_seconds=exc.data["retryAfterSeconds"])
+        raise
     if control:
         audit.command_id = f"urn:ngsi-ld:TrafficLightCommand:{audit.request_id}"
-    if not audit.event("abac", decision="ALLOW", durable=control) and control:
+    if not audit.event("rate_limit", decision="ALLOW", durable=control) and control:
         audit.event("audit", decision="BLOCK", code=-32005, reason="required_audit_unavailable")
         raise MCPError(code=-32005, message="Required control audit unavailable")
 
 
-async def authorize(ctx, call_next):
+async def authorize(ctx, call_next, *, limiter):
     """SDK policy hook. Record protocol rejections without echoing SDK error data."""
     principal = identity.get()
     if principal is None:
         raise MCPError(code=-32001, message="Authentication required")
     audit = current_audit.get()
     if ctx.method == "tools/call":
-        authorize_tool_call(principal, ctx.params or {}, audit)
+        authorize_tool_call(principal, ctx.params or {}, audit, limiter)
     try:
         return await call_next(ctx)
     except MCPError as exc:

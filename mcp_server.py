@@ -1,7 +1,7 @@
 """Authenticated Streamable HTTP gateway for the J1 simulation."""
 from __future__ import annotations
 from datetime import datetime, timezone
-from functools import wraps
+from functools import partial, wraps
 import time
 import requests
 from mcp.server import MCPServer
@@ -9,6 +9,7 @@ from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
 import uvicorn
 from audit import AuditLog, AuditMiddleware, current_audit
+from rate_limit import RateLimiter
 from security import BearerGateway, ORIGIN, authorize, signing_key
 from validation import MAX_BODY_BYTES, TOOL_ARGUMENTS, ExtensionSeconds, JunctionId, ValidatedHTTP
 from fiware_api import Orion, TRAFFIC_ID, COMMAND_TYPE, attr, values
@@ -135,12 +136,12 @@ def validated_tool(handler):
     return tool
 
 
-mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[authorize],
-                tools=[validated_tool(handler) for handler in
-                       (get_traffic_status, get_traffic_light_status, extend_green_time)])
-
-
-def create_app(audit_log=None):
+def create_app(audit_log=None, *, limiter=None):
+    if limiter is None:
+        limiter = RateLimiter.from_env()
+    mcp = MCPServer("SUMO FIWARE MCP Demo", middleware=[partial(authorize, limiter=limiter)],
+                    tools=[validated_tool(handler) for handler in
+                           (get_traffic_status, get_traffic_light_status, extend_green_time)])
     transport = TransportSecuritySettings(enable_dns_rebinding_protection=True,
                                           allowed_hosts=["127.0.0.1:8000"], allowed_origins=[ORIGIN])
     app = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=transport)
