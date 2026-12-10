@@ -54,6 +54,16 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(result["commandStatus"], "REJECTED")
         self.assertEqual(lights.calls, [])
 
+    def test_bridge_redacts_traci_failure_before_publishing(self):
+        with patch("builtins.print") as output, patch.object(run_demo, "Orion") as broker, \
+                patch.object(run_demo, "apply_command", side_effect=RuntimeError("PRIVATE_FIXTURE")):
+            broker.pending.return_value = [{"id": "example"}]
+            self.assertFalse(run_demo.process_pending(broker, "J1", "fixture"))
+        result = values(broker.patch.call_args.args[1])
+        self.assertEqual(result["commandStatus"], "FAILED")
+        self.assertNotIn("PRIVATE_FIXTURE", result["resultMessage"])
+        self.assertNotIn("PRIVATE_FIXTURE", str(output.call_args))
+
     def test_reject_invalid_seconds(self):
         lights = FakeTrafficLight()
         fake = types.SimpleNamespace(trafficlight=lights, simulation=FakeSimulation())

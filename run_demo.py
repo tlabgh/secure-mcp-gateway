@@ -175,8 +175,8 @@ def process_pending(orion: Orion, tl_id: str, run_id: str) -> bool:
         orion.patch(entity_id, {"commandStatus": attr("PROCESSING")})
         try:
             result = apply_command(tl_id, cmd)
-        except Exception as exc:
-            result = {"commandStatus": "FAILED", "resultMessage": f"TraCI loi: {exc}"}
+        except Exception:
+            result = {"commandStatus": "FAILED", "resultMessage": "TraCI khong xac nhan duoc ket qua dieu khien."}
         orion.patch(entity_id, {key: attr(value) for key, value in result.items()})
         print("[COMMAND] " + json.dumps({"id": entity_id, **result}, ensure_ascii=False), flush=True)
         modified = modified or result["commandStatus"] == "APPLIED"

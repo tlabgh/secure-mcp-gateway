@@ -5,10 +5,10 @@
 ## Kiến trúc
 
 ```text
-Windows                                         Docker Desktop
-MCP Client ── JWT :8000 ── Gateway ── mTLS ──┐
-                                           ├── NGINX :8443 ── Orion :1026 ── MongoDB
-SUMO-GUI ── TraCI ── Python bridge ── mTLS ──┘                 (broker)       (database)
+Trình duyệt → FastAPI :8080 ─┐
+                             ├─ MCP SDK + JWT → Gateway :8000 ── mTLS ─┐
+Terminal → MCP Client ───────┘                                        ├─ NGINX :8443 → Orion → MongoDB
+SUMO GUI ↔ TraCI ↔ Python bridge ─────────────────────────────── mTLS ─┘
 ```
 
 Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái từ Orion. Với `extend_green_time`, server tạo một lệnh gắn với `runId`. Bridge của phiên tương ứng kiểm tra pha đèn, thực thi qua TraCI và ghi kết quả để client đọc. Chỉ trạng thái `APPLIED` xác nhận pha đã được kéo dài.
@@ -18,11 +18,13 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 - `run_demo.py` khởi chạy SUMO, thu thập trạng thái và xử lý lệnh bằng TraCI.
 - `fiware_api.py` cấu hình phiên HTTPS, CA và cặp cert/key riêng cho Gateway hoặc bridge. Cả kiểm tra phiên bản và truy cập entity NGSI-v2 đều đi qua proxy.
 - `mcp_server.py` phục vụ ba Tool tại `http://127.0.0.1:8000/mcp` bằng Streamable HTTP (SDK 2.3.0). `mcp_client_demo.py` dùng token trong `MCP_TOKEN` cho các lệnh `list`, `status`, `light`, `extend`.
+- `web_dashboard.py` phục vụ dashboard FastAPI tại `http://127.0.0.1:8080`. `dashboard/` chứa HTML, CSS và JavaScript. Cả hai client dùng cùng ba Tool. `tests/test_web_dashboard.py` kiểm tra hợp đồng web và phạm vi phiên.
 - `security.py` xác thực từng request HTTP, kiểm RBAC theo tên Tool rồi kiểm ABAC theo ngã tư và số giây yêu cầu. CLI cấp JWT dành cho quản trị viên có khóa ký.
 - `validation.py` kiểm tra JSON-RPC và định nghĩa schema nghiêm ngặt của ba Tool. Gateway công bố cùng schema qua `tools/list` và áp dụng trước khi xét ABAC.
 - `audit.py` cấp mã yêu cầu, ghi nhật ký bảo mật JSON Lines và xoay vòng file trong `local-runs/audit/`.
 - `rate_limit.py` theo dõi lượt gọi trong cửa sổ trượt của một tiến trình Gateway.
 - `replay.py` kiểm tra độ mới của timestamp và đăng ký nonce của lệnh điều khiển trong SQLite cục bộ.
+- `evaluate_security.py` chạy các kịch bản bảo mật và đo độ trễ. Số liệu của từng lượt chạy nằm trong `local-runs/evaluation/`.
 - `network/cross.sumocfg` nạp mạng đường `cross.net.xml`, luồng và loại xe `cross.rou.xml`, cảnh quan `cross.streetscape.add.xml` và góc nhìn `cross.view.xml`. Khi thiếu mạng đường, bridge gọi netconvert để sinh từ `cross.nod.xml` và `cross.edg.xml`.
 - `docker-compose.yml` giữ volume MongoDB, tách mạng nội bộ `broker` (proxy, Orion) và `database` (Orion, MongoDB). Chỉ proxy có cổng công bố trên Windows. `nginx.conf` yêu cầu chứng thư client từ CA của demo và chỉ cho phép hai subject dịch vụ. `setup_mtls.py` sinh PKI cục bộ bằng cryptography.
 - `tests/test_logic.py` kiểm tra xử lý lệnh và dữ liệu NGSI-v2. `.gitignore` quy định các file cục bộ. Báo cáo và ảnh minh chứng được lưu riêng ngoài thư mục mã nguồn.
@@ -126,6 +128,54 @@ docker compose -p sumo-junction-starter stop
 ```
 
 Khi chia tài khoản, quản trị viên giữ khóa trong môi trường riêng và chỉ giao từng người token tương ứng qua kênh riêng. Client chỉ cần `MCP_TOKEN`. Ai đọc được khóa HS256 đều có thể cấp token. Thay khóa và khởi động lại Gateway để vô hiệu toàn bộ token cũ. Tránh ghi khóa hoặc token vào mã nguồn, lịch sử lệnh, log hay Git.
+
+## Demo bằng website và Terminal
+
+1. **PowerShell A** chạy các bước trong *Chạy trên Windows*: cài requirements (gồm FastAPI), dùng PKI hiện có hoặc tạo lần đầu, khởi động đúng Compose project rồi chạy bridge với `--fiware`. Giữ SUMO GUI mở. Khi trình bày có thể dùng `--seconds 1200 --delay 0.5`.
+2. **PowerShell B** chạy khối cấp JWT và mở Gateway ở đầu mục *Chạy Gateway và quan sát RBAC/ABAC*. Giữ nguyên B với các biến `$viewer`, `$limited`, `$operator`, `$gateway` và `$py`. Chỉ chạy các lệnh dừng sau khi kết thúc cả hai demo.
+3. **PowerShell C** mới, tại thư mục project, chạy web. Giữ C mở. Trình duyệt dùng đúng địa chỉ bên dưới. Web chỉ cần kết nối Gateway và JWT người dùng đã được cấp.
+
+```powershell
+.\.venv\Scripts\python.exe web_dashboard.py
+```
+
+4. **Ở B**, mở trang và chép JWT viewer để dán vào ô mật khẩu **Kết nối phiên**. Dùng clipboard cục bộ với lịch sử và đồng bộ clipboard đã tắt. Xóa clipboard sau khi dán. Quyền hiển thị lấy từ JWT mà Gateway vừa chấp nhận.
+
+```powershell
+Start-Process 'http://127.0.0.1:8080'
+Set-Clipboard -Value $viewer
+# Sau khi dán JWT và bấm Kết nối Gateway
+Set-Clipboard -Value ([string]::Empty)
+```
+
+| Kịch bản | Thao tác trong phiên web | Dấu hiệu để đối chiếu |
+|---|---|---|
+| Đọc và RBAC | Dùng viewer, bấm **Cập nhật**, chọn **+10 s**, **Gửi lệnh điều khiển** | Hai Tool đọc trả số liệu. Lệnh điều khiển hiện BLOCK, RBAC, `-32003`. |
+| ABAC | Bấm **Thoát**, ở B chạy `Set-Clipboard -Value $limited`, kết nối lại rồi chọn **+15 s** | BLOCK, ABAC, `-32004`. |
+| Validation | Đổi sang `$operator` bằng `Set-Clipboard -Value $operator`. Mở **Kiểm thử tham số**, lần lượt gửi `"10"` (có dấu nháy), `null`, `16` hoặc để trống | BLOCK, Validation, `-32602`. Ô này nhận giá trị JSON. Một số nguyên hợp lệ có thể tạo lệnh thật trong mô phỏng. |
+| Điều khiển | Operator chọn **+5**, **+10** hoặc **+15 s**, chờ pha xanh còn đủ thời gian rồi gửi một lần | ALLOW là quyết định Gateway. APPLIED kèm số giây trước/sau mới xác nhận SUMO thực thi. So `commandId` trong lịch sử với dòng `[COMMAND]` ở A. Đèn vàng hoặc pha xanh sắp hết có thể trả REJECTED. |
+| Replay | Sau APPLIED, bấm **Phát lại lệnh đã áp dụng** | BLOCK, Replay Protection, `-32007` và ID gốc. Web gửi lại chính nonce và timestamp của lệnh trong phiên. |
+| Rate Limiting | Với operator có cửa sổ trống, gửi một lệnh đến APPLIED, rồi bấm phát lại ba lần trong 60 giây | Hai lần đầu bị Replay chặn; lần thứ ba nhận `-32006` cùng số giây chờ. Lượt đã dùng trước đó hoặc trần chung J1 có thể khiến Rate Limiting chặn sớm hơn. |
+| Lỗi kết nối | Cuối buổi, ở B chạy `Stop-Process -Id $gateway.Id`, rồi trên web bấm **Cập nhật** | Hiện mất kết nối, các số chưa lấy được hiển thị dấu gạch. Nếu gián đoạn lúc điều khiển, tra audit cùng `commandId` trước khi quyết định hành động mới. Để chạy tiếp, cấp bộ token mới và khởi động lại Gateway theo mục trên. |
+
+**Chuyển sang Terminal khi tắt website.** Thử bước này trước khi dừng Gateway ở kịch bản lỗi kết nối. Ở C nhấn Ctrl+C. Giữ A và B mở. Trong B chạy:
+
+```powershell
+$env:MCP_TOKEN = $viewer
+& $py mcp_client_demo.py list
+& $py mcp_client_demo.py status
+& $py mcp_client_demo.py light
+& $py mcp_client_demo.py extend 10   # BLOCK RBAC
+$env:MCP_TOKEN = $limited
+& $py mcp_client_demo.py extend 15   # BLOCK ABAC
+$env:MCP_TOKEN = $operator
+# Đợi hạn mức còn trống và SUMO GUI đang ở pha xanh
+& $py mcp_client_demo.py replay-demo 10
+```
+
+**Đọc màn hình.** Sơ đồ lấy màu hướng đi thẳng từ `trafficLightState` của Tool đèn, theo `linkIndex` của mạng J1 (Bắc 1, Đông 5, Nam 9, Tây 13). `t` là giây mô phỏng ở lần đọc. Hai Tool đọc có thể lấy mẫu ở hai bước khác nhau. Số giây trên web là thời gian pha tại mẫu đó; đồng hồ cập nhật từng bước ở SUMO GUI. Mặc định web chỉ đọc lúc đăng nhập, khi bấm cập nhật và sau APPLIED. Tùy chọn 15 giây chỉ đọc khi tab đang hiển thị.
+
+**Phiên web.** Một tiến trình web giữ tối đa 32 phiên trong RAM, mỗi phiên tối đa 15 phút và kết thúc sớm hơn khi JWT hết hạn. Cookie chứa ID ngẫu nhiên với `HttpOnly`, `SameSite=Strict` và đường dẫn `/api`. POST kiểm tra Host, Origin và mã CSRF. Lịch sử tối đa 40 lượt gọi thuộc phiên hiện tại; bấm mã đối chiếu để xem ID. Đăng xuất hoặc tắt web giải phóng phiên. Chỉ dùng HTTP loopback trên máy tin cậy, chạy web bằng tài khoản không có quyền khóa dịch vụ hoặc Docker khi cần phân tách người dùng. Khi kết thúc, xóa clipboard, nhấn Ctrl+C ở C và A rồi dừng Gateway, Compose theo mục trên.
 
 ## Chính sách và giới hạn giai đoạn 2.2
 
@@ -323,3 +373,34 @@ Remove-Item Env:TEST_ORION_MTLS
 ```
 
 Các test kiểm tra 1026 đóng, proxy từ chối client thiếu chứng thư, CA lạ và JWT đơn thuần, các ID lệnh bị chặn không tồn tại, hai danh tính hợp lệ truy cập được và Python từ chối chứng thư máy chủ khi CA không khớp.
+
+## Thực nghiệm bảo mật và hiệu năng
+
+Mở một PowerShell tại thư mục project. Dùng môi trường đã cài theo mục *Chạy trên Windows*. Để đo với Orion giả lập, chỉ cần chạy `.\.venv\Scripts\python.exe evaluate_security.py`. Để đo cả hai môi trường, đợi phiên mô phỏng đang dùng kết thúc rồi chạy các lệnh sau. Tài khoản này cần có quyền đọc chứng thư Gateway và bridge.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+docker compose -p sumo-junction-starter up -d --wait
+$env:TEST_ORION_MTLS = '1'
+& $py -m unittest discover -s tests -v
+& $py evaluate_security.py --live
+```
+
+Script tự cấp JWT thử nghiệm bằng khóa ngẫu nhiên trong bộ nhớ và mở Gateway tại cổng loopback riêng. Với `--live`, nó khởi chạy một bridge và SUMO headless với seed 42, 150 bước và delay 0,25 giây. Script đếm các entity `TrafficLightCommand` của `runId` mới qua mTLS. Các lệnh của phiên này được giữ trong Orion. Mỗi nhóm kịch bản và benchmark có Gateway, hạn mức, audit và SQLite riêng. Trong kịch bản khởi động lại, hai Gateway liên tiếp dùng cùng kho nonce và khóa xác thực. Ở chế độ thật chúng chạy trong hai tiến trình Windows riêng.
+
+Đường dẫn sau chữ `Results:` là thư mục của lượt chạy. Đọc kết quả mới nhất bằng PowerShell:
+
+```powershell
+$run = (Get-ChildItem .\local-runs\evaluation -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+Import-Csv "$run\cases.csv" | Format-Table mode,id,expected,actual,layer,code,commands,outcome,passed
+$s = Get-Content "$run\summary.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$s.matrix | ConvertTo-Json -Depth 4
+$s.latency | Format-Table mode,metric,field,n,mean_ms,median_ms,p95_ms,min_ms,max_ms
+$s.paired_read_overhead
+```
+
+- **Thiết kế.** `plan.json` ghi nhãn hợp lệ/vi phạm, lớp, mã lỗi và số lệnh dự kiến trước khi gửi yêu cầu đầu tiên. `cases.csv` ghi phản hồi, quyết định, thời gian, số lệnh trước/sau và ID đối chiếu. Với lệnh được phép, script kiểm tra cùng một `commandId` trong phản hồi, audit và Orion, cùng mức tăng thực tế 10 giây. Kết quả từ Orion giả lập được đánh dấu `mock`.
+- **Ma trận.** Mẫu dương là yêu cầu vi phạm chính sách. TP là vi phạm bị chặn, FN là vi phạm được tiếp nhận, FP là yêu cầu hợp lệ bị chặn và TN là yêu cầu hợp lệ được tiếp nhận. Tỷ lệ phát hiện dùng số vi phạm có bằng chứng từ chối chia cho tổng vi phạm định trước. Tỷ lệ ngăn chặn là TP / tổng vi phạm, chặn nhầm là FP / tổng hợp lệ. Ca thiếu bằng chứng hoặc chưa chạy được báo riêng. Hãy kiểm tra `completed`, `scenarios_passed`, `expected_cases` và `failed_samples` trước khi trích số liệu.
+- **Độ trễ.** `samples.csv` giữ cả warm-up, lỗi và mã đối chiếu. Đo tuần tự 4 lượt làm nóng + 30 lượt đọc; điều khiển thật dùng 1 + 5 lượt, luân phiên hai operator trong trần J1 mặc định. Chờ pha xanh trước khi bắt đầu đồng hồ. Thời gian đến `APPLIED` tính từ lúc client gửi đến lúc nhận phản hồi, gồm thời gian chờ bridge và Gateway đọc trạng thái. `security_ms` là tổng hai khoảng đo bên trong Gateway: nhận diện danh tính và kiểm tra HTTP tới khi ghi audit chấp nhận (trừ chờ nhận body), rồi kiểm chính sách Tool tới trước handler. Đây là thời gian thực trôi qua, gồm I/O audit và SQLite khi áp dụng.
+- **Baseline.** Hai nhánh ASGI cùng gọi Tool đọc, cùng MCP SDK, payload, Orion giả lập và client trong bộ nhớ. Thứ tự hai lần đo đảo sau mỗi cặp. Chênh lệch từng cặp dùng để tính overhead riêng cho phép đọc trong harness. Cả hai dùng xác thực Host của SDK. Chỉ Gateway có bảo mật mới được mở socket. p95 lấy theo thứ hạng gần trên; với 5 mẫu điều khiển, p95 bằng mẫu lớn nhất.
+- **Ranh giới kết luận.** Nhật ký và SQLite phụ thuộc quyền truy cập file của Windows. Người đọc được khóa dịch vụ hoặc quản lý Docker nằm trong vùng tin cậy. Rate Limiting dùng khóa trong một tiến trình và bắt đầu lại khi Gateway khởi động lại. Replay dùng giao dịch SQLite trên đĩa. Nhiều lệnh mới có thể cộng dồn trên cùng pha xanh trong hạn mức. Nếu audit trước điều khiển hoặc SQLite lỗi, yêu cầu dừng trước Orion. Khi kết quả chưa rõ, tra `commandId` qua mTLS và audit trước khi quyết định gửi một hành động mới.
