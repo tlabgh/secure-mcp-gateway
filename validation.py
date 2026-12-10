@@ -1,5 +1,6 @@
 """Validation at the HTTP boundary and for the three J1 tool contracts."""
 import json
+import time
 from typing import Annotated, Literal
 
 from mcp.shared.exceptions import MCPError
@@ -10,10 +11,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, PlainTextResponse
+from audit import current_audit
+from replay import check_timestamp
 
 MAX_BODY_BYTES = 64 * 1024
 JunctionId = Literal["J1"]
 ExtensionSeconds = Annotated[int, Field(strict=True, ge=5, le=15)]
+Nonce = Annotated[str, Field(strict=True, min_length=36, max_length=36,
+                             pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")]
+UnixTimestamp = Annotated[int, Field(strict=True, ge=0, description="Unix timestamp in UTC seconds")]
 
 
 class ReadArguments(BaseModel):
@@ -24,6 +30,8 @@ class ReadArguments(BaseModel):
 class ExtendArguments(ReadArguments):
     junction_id: JunctionId
     extra_seconds: ExtensionSeconds
+    nonce: Nonce
+    timestamp: UnixTimestamp
 
 
 TOOL_ARGUMENTS = {
@@ -43,14 +51,17 @@ def validate_arguments(name, params):
     if params.keys() - CALL_FIELDS:
         raise MCPError(INVALID_PARAMS, "Unexpected tools/call parameter")
     try:
-        return TOOL_ARGUMENTS[name].model_validate(params.get("arguments", {}))
+        arguments = TOOL_ARGUMENTS[name].model_validate(params.get("arguments", {}))
     except ValidationError as exc:
         # Return only known field names; keep request values and arbitrary keys out of errors.
         problem = exc.errors(include_input=False, include_url=False)[0]
         field = problem["loc"][0] if problem["loc"] else None
-        if field in ("junction_id", "extra_seconds"):
+        if field in ("junction_id", "extra_seconds", "nonce", "timestamp"):
             raise MCPError(INVALID_PARAMS, f"Invalid or missing {field}") from None
         raise MCPError(INVALID_PARAMS, "Invalid tool arguments or unexpected field") from None
+    if isinstance(arguments, ExtendArguments):
+        check_timestamp(arguments.timestamp, time.time())
+    return arguments
 
 
 def unique_members(pairs):
@@ -103,6 +114,7 @@ class ValidatedHTTP:
         try:
             body = await request.body()
         except ClientDisconnect:
+            current_audit.get().event("http_validation", decision="BLOCK", reason="client_disconnected")
             return
         request_id = None
         try:
@@ -119,6 +131,11 @@ class ValidatedHTTP:
                     request_id = message["id"]
                 error = {"code": INVALID_REQUEST, "message": "Invalid JSON-RPC envelope"}
             else:
+                audit = current_audit.get()
+                method = message.get("method")
+                if method in SPEC_CLIENT_METHODS or method in SPEC_CLIENT_NOTIFICATION_METHODS:
+                    audit.method = method
+                audit.event("http_validation", decision="ALLOW")
                 # Replay the original bounded body once; later receives still see disconnects.
                 async def replay():
                     nonlocal body
@@ -128,5 +145,6 @@ class ValidatedHTTP:
                     return await receive()
 
                 return await self.app(scope, replay, send)
+        current_audit.get().event("http_validation", decision="BLOCK", code=error["code"], reason=error["message"])
         reply = JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": error}, status_code=400)
         await reply(scope, receive, send)

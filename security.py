@@ -8,8 +8,10 @@ import time
 
 import jwt
 from mcp.shared.exceptions import MCPError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
+from audit import current_audit
 from validation import ExtendArguments, validate_arguments, validate_tool_name
 
 ISSUER = "sumo-local-admin"
@@ -21,6 +23,7 @@ PERMISSIONS = {"viewer": READ_TOOLS, "operator": READ_TOOLS | {"extend_green_tim
 
 @dataclass(frozen=True)
 class Identity:
+    issuer: str
     subject: str
     role: str
     allowed_junctions: frozenset[str]
@@ -53,7 +56,7 @@ def verify(token, key):
     role = claims["role"]
     if type(limit) is not int or not (limit == 0 if role == "viewer" else 5 <= limit <= 15):
         raise jwt.InvalidTokenError("Invalid extension limit")
-    return Identity(claims["sub"], role, frozenset(junctions), limit)
+    return Identity(claims["iss"], claims["sub"], role, frozenset(junctions), limit)
 
 
 class BearerGateway:
@@ -67,9 +70,12 @@ class BearerGateway:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         headers = Headers(scope=scope)
+        audit = current_audit.get()
         if "mcp-session-id" in headers:
+            audit.event("http_validation", decision="BLOCK", code=400, reason="session_header_forbidden")
             return await PlainTextResponse("Sessions are disabled", 400)(scope, receive, send)
         if headers.getlist("origin") not in ([], [ORIGIN]):
+            audit.event("http_validation", decision="BLOCK", code=403, reason="origin_forbidden")
             return await PlainTextResponse("Origin forbidden", 403)(scope, receive, send)
         credentials = headers.getlist("authorization")
         try:
@@ -80,12 +86,16 @@ class BearerGateway:
                 raise jwt.InvalidTokenError
             principal = verify(token, self.key)
         except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError):
+            audit.event("authentication", decision="BLOCK", code=401, reason="invalid_bearer_token")
             response = PlainTextResponse("Invalid bearer token", 401, headers={"WWW-Authenticate": "Bearer"})
             return await response(scope, receive, send)
         except PermissionError:
+            audit.event("authentication", decision="BLOCK", code=403, reason="invalid_role")
             return await PlainTextResponse("Role forbidden", 403)(scope, receive, send)
         marker = identity.set(principal)
         try:
+            audit.identify(principal)
+            audit.event("authentication", decision="ALLOW")
             await self.app(scope, receive, send)
         finally:
             identity.reset(marker)
@@ -98,20 +108,68 @@ def check_attributes(principal, arguments):
         raise MCPError(code=-32004, message="Extension outside permitted range")
 
 
-async def authorize(ctx, call_next):
-    """SDK policy hook. The dispatched tool name is checked before its handler."""
+async def authorize_tool_call(principal, params, audit, limiter, replay_store):
+    name = params.get("name")
+    layer = "arguments_validation"
+    try:
+        validate_tool_name(name)
+        audit.tool = name
+        layer = "rbac"
+        if name not in PERMISSIONS[principal.role]:
+            raise MCPError(code=-32003, message="Tool forbidden")
+        audit.event(layer, decision="ALLOW")
+        layer = "arguments_validation"
+        arguments = validate_arguments(name, params)
+        audit.arguments = arguments.model_dump(include={"junction_id", "extra_seconds"})
+        audit.event(layer, decision="ALLOW")
+        layer = "abac"
+        check_attributes(principal, arguments)
+        audit.event(layer, decision="ALLOW")
+    except MCPError as exc:
+        # These policy functions return only static messages and known contract field names.
+        audit.event(layer, decision="BLOCK", code=exc.code, reason=exc.message)
+        raise
+
+    control = isinstance(arguments, ExtendArguments)
+    try:
+        limiter.admit(principal.issuer, principal.subject, control=control)
+    except MCPError as exc:
+        audit.event("rate_limit", decision="BLOCK", code=exc.code, reason=exc.data["reason"],
+                    retry_after_seconds=exc.data["retryAfterSeconds"])
+        raise
+    audit.event("rate_limit", decision="ALLOW")
+    if not control:
+        return
+    command_id = f"urn:ngsi-ld:TrafficLightCommand:{audit.request_id}"
+    try:
+        await run_in_threadpool(replay_store.register, principal.issuer, principal.subject,
+                                arguments.nonce, arguments.timestamp, command_id)
+    except MCPError as exc:
+        audit.event("replay_protection", decision="BLOCK", code=exc.code, reason=exc.message,
+                    original_command_id=(exc.data or {}).get("commandId"))
+        raise
+    audit.command_id = command_id
+    if not audit.event("replay_protection", decision="ALLOW", durable=True):
+        audit.event("audit", decision="BLOCK", code=-32005, reason="required_audit_unavailable")
+        raise MCPError(code=-32005, message="Required control audit unavailable")
+
+
+async def authorize(ctx, call_next, *, limiter, replay_store):
+    """SDK policy hook. Record protocol rejections without echoing SDK error data."""
     principal = identity.get()
     if principal is None:
         raise MCPError(code=-32001, message="Authentication required")
+    audit = current_audit.get()
     if ctx.method == "tools/call":
-        params = ctx.params or {}
-        name = params.get("name")
-        validate_tool_name(name)
-        if name not in PERMISSIONS[principal.role]:
-            raise MCPError(code=-32003, message="Tool forbidden")
-        arguments = validate_arguments(name, params)
-        check_attributes(principal, arguments)
-    return await call_next(ctx)
+        await authorize_tool_call(principal, ctx.params or {}, audit, limiter, replay_store)
+    try:
+        return await call_next(ctx)
+    except MCPError as exc:
+        if exc.code in (-32600, -32601, -32602):
+            audit.event("protocol", decision="BLOCK", code=exc.code, reason="invalid_protocol_request")
+        else:
+            audit.event("protocol", outcome="ERROR", code=exc.code, reason="protocol_error")
+        raise
 
 
 if __name__ == "__main__":
