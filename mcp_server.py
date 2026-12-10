@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from functools import partial, wraps
 import time
-import requests
 from mcp.server import MCPServer
 from mcp.server.mcpserver.tools import Tool
 from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
@@ -42,8 +41,8 @@ def get_traffic_status(junction_id: JunctionId = "J1") -> dict:
                 "simulationSecond": d.get("simulationSecond"),
                 "simulationLikelyActive": d["simulationLikelyActive"],
                 "dataAgeSeconds": d["dataAgeSeconds"]}
-    except requests.RequestException as e:
-        return {"success": False, "error": f"Khong lay duoc du lieu FIWARE: {e}"}
+    except OSError:
+        return {"success": False, "error": "Khong lay duoc du lieu FIWARE."}
 
 
 def get_traffic_light_status(junction_id: JunctionId = "J1") -> dict:
@@ -58,8 +57,8 @@ def get_traffic_light_status(junction_id: JunctionId = "J1") -> dict:
                 "phaseIndex": d.get("phaseIndex"),
                 "simulationSecond": d.get("simulationSecond"),
                 "simulationLikelyActive": d["simulationLikelyActive"]}
-    except requests.RequestException as e:
-        return {"success": False, "error": f"Khong lay duoc trang thai den: {e}"}
+    except OSError:
+        return {"success": False, "error": "Khong lay duoc trang thai den."}
 
 
 def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds,
@@ -103,17 +102,18 @@ def extend_green_time(junction_id: JunctionId, extra_seconds: ExtensionSeconds,
             if status in {"APPLIED", "REJECTED", "FAILED"}:
                 return {"success": status == "APPLIED", "status": status, "commandId": command_id,
                         "junctionId": junction_id, "extraSeconds": extra_seconds,
-                        "message": value.get("resultMessage"),
+                        "message": ("TraCI khong xac nhan duoc ket qua dieu khien."
+                                    if status == "FAILED" else value.get("resultMessage")),
                         "beforeRemainingSeconds": value.get("beforeRemainingSeconds"),
                         "afterRemainingSeconds": value.get("afterRemainingSeconds"),
                         "executedAtSimSecond": value.get("executedAtSimSecond")}
         return {"success": False, "status": "PENDING", "commandId": command_id,
                 "message": "Chua nhan duoc xac nhan trong 12 giay; khong duoc coi la da thuc thi."}
-    except requests.RequestException as e:
+    except OSError:
         if command_id is not None:
             return {"success": False, "status": "UNKNOWN", "commandId": command_id,
                     "message": "Chua xac nhan ket qua. Doi chieu commandId trong Orion truoc khi thu lai."}
-        return {"success": False, "error": f"Loi API FIWARE: {e}"}
+        return {"success": False, "error": "Loi ket noi FIWARE."}
 
 
 def validated_tool(handler):
@@ -124,7 +124,8 @@ def validated_tool(handler):
             data = handler(*args, **kwargs)
         except Exception:
             audit.event("tool", outcome="UNKNOWN" if audit.command_id else "ERROR", reason="handler_error")
-            raise
+            # Keep internal exception details out of the SDK's own error handling.
+            raise RuntimeError("Tool execution failed. Check Gateway audit.") from None
         if audit.command_id:
             status = data.get("status")
             outcome = status if status in ("APPLIED", "REJECTED", "FAILED", "PENDING", "UNKNOWN") else "NOT_SUBMITTED"

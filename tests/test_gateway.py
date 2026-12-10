@@ -380,6 +380,24 @@ class GatewayTests(unittest.TestCase):
         orion.assert_called_once()
 
     @patch("mcp_server.Orion")
+    def test_internal_errors_are_redacted_at_tool_boundary(self, orion):
+        token = self.token(role="operator")
+        marker = "PRIVATE_CERT_PATH_FIXTURE"
+        for name, failure in (("get_traffic_status", requests.ConnectionError(marker)),
+                              ("get_traffic_light_status", OSError(marker)),
+                              ("extend_green_time", OSError(marker)),
+                              ("extend_green_time", RuntimeError(marker))):
+            orion.side_effect = failure
+            reply = self.call(token, name)
+            self.assertEqual(self.events(reply)[-1]["layer"], "tool")
+            self.assertNotIn(marker, reply.text)
+            self.assertNotIn(marker, json.dumps(self.events(reply)))
+            if isinstance(failure, RuntimeError):
+                self.assertTrue(reply.json()["result"]["isError"])
+                self.assertEqual(self.events(reply)[-1]["outcome"], "UNKNOWN")
+                self.assertIn(reply.headers["X-Request-ID"], self.events(reply)[-1]["commandId"])
+
+    @patch("mcp_server.Orion")
     def test_shared_read_window_across_tokens_and_discovery(self, orion):
         first, renewed = self.token(jti="first"), self.token(jti="renewed")
         self.assertNotEqual(first, renewed)

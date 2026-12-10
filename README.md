@@ -23,6 +23,7 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 - `audit.py` cấp mã yêu cầu, ghi nhật ký bảo mật JSON Lines và xoay vòng file trong `local-runs/audit/`.
 - `rate_limit.py` theo dõi lượt gọi trong cửa sổ trượt của một tiến trình Gateway.
 - `replay.py` kiểm tra độ mới của timestamp và đăng ký nonce của lệnh điều khiển trong SQLite cục bộ.
+- `evaluate_security.py` chạy các kịch bản bảo mật và đo độ trễ. Số liệu của từng lượt chạy nằm trong `local-runs/evaluation/`.
 - `network/cross.sumocfg` nạp mạng đường `cross.net.xml`, luồng và loại xe `cross.rou.xml`, cảnh quan `cross.streetscape.add.xml` và góc nhìn `cross.view.xml`. Khi thiếu mạng đường, bridge gọi netconvert để sinh từ `cross.nod.xml` và `cross.edg.xml`.
 - `docker-compose.yml` giữ volume MongoDB, tách mạng nội bộ `broker` (proxy, Orion) và `database` (Orion, MongoDB). Chỉ proxy có cổng công bố trên Windows. `nginx.conf` yêu cầu chứng thư client từ CA của demo và chỉ cho phép hai subject dịch vụ. `setup_mtls.py` sinh PKI cục bộ bằng cryptography.
 - `tests/test_logic.py` kiểm tra xử lý lệnh và dữ liệu NGSI-v2. `.gitignore` quy định các file cục bộ. Báo cáo và ảnh minh chứng được lưu riêng ngoài thư mục mã nguồn.
@@ -323,3 +324,34 @@ Remove-Item Env:TEST_ORION_MTLS
 ```
 
 Các test kiểm tra 1026 đóng, proxy từ chối client thiếu chứng thư, CA lạ và JWT đơn thuần, các ID lệnh bị chặn không tồn tại, hai danh tính hợp lệ truy cập được và Python từ chối chứng thư máy chủ khi CA không khớp.
+
+## Thực nghiệm bảo mật và hiệu năng
+
+Mở một PowerShell tại thư mục project. Dùng môi trường đã cài theo mục *Chạy trên Windows*. Để đo với Orion giả lập, chỉ cần chạy `.\.venv\Scripts\python.exe evaluate_security.py`. Để đo cả hai môi trường, đợi phiên mô phỏng đang dùng kết thúc rồi chạy các lệnh sau. Tài khoản này cần có quyền đọc chứng thư Gateway và bridge.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+docker compose -p sumo-junction-starter up -d --wait
+$env:TEST_ORION_MTLS = '1'
+& $py -m unittest discover -s tests -v
+& $py evaluate_security.py --live
+```
+
+Script tự cấp JWT thử nghiệm bằng khóa ngẫu nhiên trong bộ nhớ và mở Gateway tại cổng loopback riêng. Với `--live`, nó khởi chạy một bridge và SUMO headless với seed 42, 150 bước và delay 0,25 giây. Script đếm các entity `TrafficLightCommand` của `runId` mới qua mTLS. Các lệnh của phiên này được giữ trong Orion. Mỗi nhóm kịch bản và benchmark có Gateway, hạn mức, audit và SQLite riêng. Trong kịch bản khởi động lại, hai Gateway liên tiếp dùng cùng kho nonce và khóa xác thực. Ở chế độ thật chúng chạy trong hai tiến trình Windows riêng.
+
+Đường dẫn sau chữ `Results:` là thư mục của lượt chạy. Đọc kết quả mới nhất bằng PowerShell:
+
+```powershell
+$run = (Get-ChildItem .\local-runs\evaluation -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName
+Import-Csv "$run\cases.csv" | Format-Table mode,id,expected,actual,layer,code,commands,outcome,passed
+$s = Get-Content "$run\summary.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$s.matrix | ConvertTo-Json -Depth 4
+$s.latency | Format-Table mode,metric,field,n,mean_ms,median_ms,p95_ms,min_ms,max_ms
+$s.paired_read_overhead
+```
+
+- **Thiết kế.** `plan.json` ghi nhãn hợp lệ/vi phạm, lớp, mã lỗi và số lệnh dự kiến trước khi gửi yêu cầu đầu tiên. `cases.csv` ghi phản hồi, quyết định, thời gian, số lệnh trước/sau và ID đối chiếu. Với lệnh được phép, script kiểm tra cùng một `commandId` trong phản hồi, audit và Orion, cùng mức tăng thực tế 10 giây. Kết quả từ Orion giả lập được đánh dấu `mock`.
+- **Ma trận.** Mẫu dương là yêu cầu vi phạm chính sách. TP là vi phạm bị chặn, FN là vi phạm được tiếp nhận, FP là yêu cầu hợp lệ bị chặn và TN là yêu cầu hợp lệ được tiếp nhận. Tỷ lệ phát hiện dùng số vi phạm có bằng chứng từ chối chia cho tổng vi phạm định trước. Tỷ lệ ngăn chặn là TP / tổng vi phạm, chặn nhầm là FP / tổng hợp lệ. Ca thiếu bằng chứng hoặc chưa chạy được báo riêng. Hãy kiểm tra `completed`, `scenarios_passed`, `expected_cases` và `failed_samples` trước khi trích số liệu.
+- **Độ trễ.** `samples.csv` giữ cả warm-up, lỗi và mã đối chiếu. Đo tuần tự 4 lượt làm nóng + 30 lượt đọc; điều khiển thật dùng 1 + 5 lượt, luân phiên hai operator trong trần J1 mặc định. Chờ pha xanh trước khi bắt đầu đồng hồ. Thời gian đến `APPLIED` tính từ lúc client gửi đến lúc nhận phản hồi, gồm thời gian chờ bridge và Gateway đọc trạng thái. `security_ms` là tổng hai khoảng đo bên trong Gateway: nhận diện danh tính và kiểm tra HTTP tới khi ghi audit chấp nhận (trừ chờ nhận body), rồi kiểm chính sách Tool tới trước handler. Đây là thời gian thực trôi qua, gồm I/O audit và SQLite khi áp dụng.
+- **Baseline.** Hai nhánh ASGI cùng gọi Tool đọc, cùng MCP SDK, payload, Orion giả lập và client trong bộ nhớ. Thứ tự hai lần đo đảo sau mỗi cặp. Chênh lệch từng cặp dùng để tính overhead riêng cho phép đọc trong harness. Cả hai dùng xác thực Host của SDK. Chỉ Gateway có bảo mật mới được mở socket. p95 lấy theo thứ hạng gần trên; với 5 mẫu điều khiển, p95 bằng mẫu lớn nhất.
+- **Ranh giới kết luận.** Nhật ký và SQLite phụ thuộc quyền truy cập file của Windows. Người đọc được khóa dịch vụ hoặc quản lý Docker nằm trong vùng tin cậy. Rate Limiting dùng khóa trong một tiến trình và bắt đầu lại khi Gateway khởi động lại. Replay dùng giao dịch SQLite trên đĩa. Nhiều lệnh mới có thể cộng dồn trên cùng pha xanh trong hạn mức. Nếu audit trước điều khiển hoặc SQLite lỗi, yêu cầu dừng trước Orion. Khi kết quả chưa rõ, tra `commandId` qua mTLS và audit trước khi quyết định gửi một hành động mới.
