@@ -5,10 +5,10 @@
 ## Kiến trúc
 
 ```text
-Windows                                         Docker Desktop
-MCP Client ── JWT :8000 ── Gateway ── mTLS ──┐
-                                           ├── NGINX :8443 ── Orion :1026 ── MongoDB
-SUMO-GUI ── TraCI ── Python bridge ── mTLS ──┘                 (broker)       (database)
+Trình duyệt → FastAPI :8080 ─┐
+                             ├─ MCP SDK + JWT → Gateway :8000 ── mTLS ─┐
+Terminal → MCP Client ───────┘                                        ├─ NGINX :8443 → Orion → MongoDB
+SUMO GUI ↔ TraCI ↔ Python bridge ─────────────────────────────── mTLS ─┘
 ```
 
 Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái từ Orion. Với `extend_green_time`, server tạo một lệnh gắn với `runId`. Bridge của phiên tương ứng kiểm tra pha đèn, thực thi qua TraCI và ghi kết quả để client đọc. Chỉ trạng thái `APPLIED` xác nhận pha đã được kéo dài.
@@ -18,6 +18,7 @@ Bridge ghi trạng thái xe và đèn vào Orion. Hai Tool đọc trạng thái 
 - `run_demo.py` khởi chạy SUMO, thu thập trạng thái và xử lý lệnh bằng TraCI.
 - `fiware_api.py` cấu hình phiên HTTPS, CA và cặp cert/key riêng cho Gateway hoặc bridge. Cả kiểm tra phiên bản và truy cập entity NGSI-v2 đều đi qua proxy.
 - `mcp_server.py` phục vụ ba Tool tại `http://127.0.0.1:8000/mcp` bằng Streamable HTTP (SDK 2.3.0). `mcp_client_demo.py` dùng token trong `MCP_TOKEN` cho các lệnh `list`, `status`, `light`, `extend`.
+- `web_dashboard.py` phục vụ dashboard FastAPI tại `http://127.0.0.1:8080`. `dashboard/` chứa HTML, CSS và JavaScript. Cả hai client dùng cùng ba Tool. `tests/test_web_dashboard.py` kiểm tra hợp đồng web và phạm vi phiên.
 - `security.py` xác thực từng request HTTP, kiểm RBAC theo tên Tool rồi kiểm ABAC theo ngã tư và số giây yêu cầu. CLI cấp JWT dành cho quản trị viên có khóa ký.
 - `validation.py` kiểm tra JSON-RPC và định nghĩa schema nghiêm ngặt của ba Tool. Gateway công bố cùng schema qua `tools/list` và áp dụng trước khi xét ABAC.
 - `audit.py` cấp mã yêu cầu, ghi nhật ký bảo mật JSON Lines và xoay vòng file trong `local-runs/audit/`.
@@ -127,6 +128,54 @@ docker compose -p sumo-junction-starter stop
 ```
 
 Khi chia tài khoản, quản trị viên giữ khóa trong môi trường riêng và chỉ giao từng người token tương ứng qua kênh riêng. Client chỉ cần `MCP_TOKEN`. Ai đọc được khóa HS256 đều có thể cấp token. Thay khóa và khởi động lại Gateway để vô hiệu toàn bộ token cũ. Tránh ghi khóa hoặc token vào mã nguồn, lịch sử lệnh, log hay Git.
+
+## Demo bằng website và Terminal
+
+1. **PowerShell A** chạy các bước trong *Chạy trên Windows*: cài requirements (gồm FastAPI), dùng PKI hiện có hoặc tạo lần đầu, khởi động đúng Compose project rồi chạy bridge với `--fiware`. Giữ SUMO GUI mở. Khi trình bày có thể dùng `--seconds 1200 --delay 0.5`.
+2. **PowerShell B** chạy khối cấp JWT và mở Gateway ở đầu mục *Chạy Gateway và quan sát RBAC/ABAC*. Giữ nguyên B với các biến `$viewer`, `$limited`, `$operator`, `$gateway` và `$py`. Chỉ chạy các lệnh dừng sau khi kết thúc cả hai demo.
+3. **PowerShell C** mới, tại thư mục project, chạy web. Giữ C mở. Trình duyệt dùng đúng địa chỉ bên dưới. Web chỉ cần kết nối Gateway và JWT người dùng đã được cấp.
+
+```powershell
+.\.venv\Scripts\python.exe web_dashboard.py
+```
+
+4. **Ở B**, mở trang và chép JWT viewer để dán vào ô mật khẩu **Kết nối phiên**. Dùng clipboard cục bộ với lịch sử và đồng bộ clipboard đã tắt. Xóa clipboard sau khi dán. Quyền hiển thị lấy từ JWT mà Gateway vừa chấp nhận.
+
+```powershell
+Start-Process 'http://127.0.0.1:8080'
+Set-Clipboard -Value $viewer
+# Sau khi dán JWT và bấm Kết nối Gateway
+Set-Clipboard -Value ([string]::Empty)
+```
+
+| Kịch bản | Thao tác trong phiên web | Dấu hiệu để đối chiếu |
+|---|---|---|
+| Đọc và RBAC | Dùng viewer, bấm **Cập nhật**, chọn **+10 s**, **Gửi lệnh điều khiển** | Hai Tool đọc trả số liệu. Lệnh điều khiển hiện BLOCK, RBAC, `-32003`. |
+| ABAC | Bấm **Thoát**, ở B chạy `Set-Clipboard -Value $limited`, kết nối lại rồi chọn **+15 s** | BLOCK, ABAC, `-32004`. |
+| Validation | Đổi sang `$operator` bằng `Set-Clipboard -Value $operator`. Mở **Kiểm thử tham số**, lần lượt gửi `"10"` (có dấu nháy), `null`, `16` hoặc để trống | BLOCK, Validation, `-32602`. Ô này nhận giá trị JSON. Một số nguyên hợp lệ có thể tạo lệnh thật trong mô phỏng. |
+| Điều khiển | Operator chọn **+5**, **+10** hoặc **+15 s**, chờ pha xanh còn đủ thời gian rồi gửi một lần | ALLOW là quyết định Gateway. APPLIED kèm số giây trước/sau mới xác nhận SUMO thực thi. So `commandId` trong lịch sử với dòng `[COMMAND]` ở A. Đèn vàng hoặc pha xanh sắp hết có thể trả REJECTED. |
+| Replay | Sau APPLIED, bấm **Phát lại lệnh đã áp dụng** | BLOCK, Replay Protection, `-32007` và ID gốc. Web gửi lại chính nonce và timestamp của lệnh trong phiên. |
+| Rate Limiting | Với operator có cửa sổ trống, gửi một lệnh đến APPLIED, rồi bấm phát lại ba lần trong 60 giây | Hai lần đầu bị Replay chặn; lần thứ ba nhận `-32006` cùng số giây chờ. Lượt đã dùng trước đó hoặc trần chung J1 có thể khiến Rate Limiting chặn sớm hơn. |
+| Lỗi kết nối | Cuối buổi, ở B chạy `Stop-Process -Id $gateway.Id`, rồi trên web bấm **Cập nhật** | Hiện mất kết nối, các số chưa lấy được hiển thị dấu gạch. Nếu gián đoạn lúc điều khiển, tra audit cùng `commandId` trước khi quyết định hành động mới. Để chạy tiếp, cấp bộ token mới và khởi động lại Gateway theo mục trên. |
+
+**Chuyển sang Terminal khi tắt website.** Thử bước này trước khi dừng Gateway ở kịch bản lỗi kết nối. Ở C nhấn Ctrl+C. Giữ A và B mở. Trong B chạy:
+
+```powershell
+$env:MCP_TOKEN = $viewer
+& $py mcp_client_demo.py list
+& $py mcp_client_demo.py status
+& $py mcp_client_demo.py light
+& $py mcp_client_demo.py extend 10   # BLOCK RBAC
+$env:MCP_TOKEN = $limited
+& $py mcp_client_demo.py extend 15   # BLOCK ABAC
+$env:MCP_TOKEN = $operator
+# Đợi hạn mức còn trống và SUMO GUI đang ở pha xanh
+& $py mcp_client_demo.py replay-demo 10
+```
+
+**Đọc màn hình.** Sơ đồ lấy màu hướng đi thẳng từ `trafficLightState` của Tool đèn, theo `linkIndex` của mạng J1 (Bắc 1, Đông 5, Nam 9, Tây 13). `t` là giây mô phỏng ở lần đọc. Hai Tool đọc có thể lấy mẫu ở hai bước khác nhau. Số giây trên web là thời gian pha tại mẫu đó; đồng hồ cập nhật từng bước ở SUMO GUI. Mặc định web chỉ đọc lúc đăng nhập, khi bấm cập nhật và sau APPLIED. Tùy chọn 15 giây chỉ đọc khi tab đang hiển thị.
+
+**Phiên web.** Một tiến trình web giữ tối đa 32 phiên trong RAM, mỗi phiên tối đa 15 phút và kết thúc sớm hơn khi JWT hết hạn. Cookie chứa ID ngẫu nhiên với `HttpOnly`, `SameSite=Strict` và đường dẫn `/api`. POST kiểm tra Host, Origin và mã CSRF. Lịch sử tối đa 40 lượt gọi thuộc phiên hiện tại; bấm mã đối chiếu để xem ID. Đăng xuất hoặc tắt web giải phóng phiên. Chỉ dùng HTTP loopback trên máy tin cậy, chạy web bằng tài khoản không có quyền khóa dịch vụ hoặc Docker khi cần phân tách người dùng. Khi kết thúc, xóa clipboard, nhấn Ctrl+C ở C và A rồi dừng Gateway, Compose theo mục trên.
 
 ## Chính sách và giới hạn giai đoạn 2.2
 

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0d1419" />
+    <title>Junction · Trung tâm điều khiển J1</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/assets/dashboard.css" />
+    <script defer src="/assets/dashboard.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="top-inner">
+        <div class="brand">
+          <span class="mark" aria-hidden="true">╬</span><strong>Junction</strong
+          ><span class="brand-sub">Secure MCP Gateway</span>
+        </div>
+        <nav aria-label="Điều hướng">
+          <a href="#overview" class="nav-active">Tổng quan</a><a href="#history">Lịch sử</a>
+        </nav>
+        <button id="account" class="quiet">
+          <span data-icon="key"></span><span id="profile">Kết nối phiên</span>
+        </button>
+      </div>
+    </header>
+    <main id="overview">
+      <div class="page-title">
+        <div>
+          <div class="eyebrow"><i></i> GIÁM SÁT GIAO THÔNG</div>
+          <h1>Trung tâm điều khiển</h1>
+          <p>Ngã tư J1 <span class="sep">/</span> Mô phỏng SUMO</p>
+        </div>
+        <div class="toolbar">
+          <span id="link-state" class="pill"><i></i> Chưa kết nối</span
+          ><button id="refresh" class="quiet"><span data-icon="refresh"></span>Cập nhật</button>
+        </div>
+      </div>
+
+      <section class="metrics" aria-label="Số liệu giao thông">
+        <article class="metric">
+          <div><span data-icon="car" class="metric-icon mint"></span><span>Phương tiện</span></div>
+          <p><b id="vehicles">—</b> <small>xe</small></p>
+        </article>
+        <article class="metric">
+          <div><span data-icon="pause" class="metric-icon amber"></span><span>Xe đang dừng</span></div>
+          <p><b id="stopped">—</b> <small>xe</small></p>
+        </article>
+        <article class="metric">
+          <div><span data-icon="speed" class="metric-icon blue"></span><span>Tốc độ trung bình</span></div>
+          <p><b id="speed">—</b> <small>km/h</small></p>
+        </article>
+        <article class="metric">
+          <div>
+            <span data-icon="timer" class="metric-icon violet"></span><span>Thời gian còn lại của pha</span>
+          </div>
+          <p><b id="remaining">—</b> <small>giây</small></p>
+        </article>
+      </section>
+
+      <div class="workspace">
+        <section class="panel map-panel">
+          <div class="panel-head">
+            <div class="heading">
+              <span data-icon="junction"></span>
+              <h2>Sơ đồ giao lộ</h2>
+            </div>
+            <span id="sim-state" class="pill"><i></i> Chưa có dữ liệu</span>
+          </div>
+          <div class="map">
+            <canvas id="map" aria-label="Sơ đồ hướng đi thẳng tại ngã tư J1"></canvas>
+            <span class="map-key">J1 <span>/</span> TÍN HIỆU ĐI THẲNG</span>
+            <span class="map-time" id="map-time">t = — s</span>
+          </div>
+          <div class="map-foot">
+            <span id="directions">Chờ trạng thái đèn</span
+            ><label><input id="auto" type="checkbox" /> Tự cập nhật 15 s</label>
+          </div>
+        </section>
+        <section class="panel commands">
+          <div class="panel-head">
+            <div class="heading">
+              <span data-icon="sliders"></span>
+              <h2>Điều khiển tín hiệu</h2>
+            </div>
+            <span class="tag">J1</span>
+          </div>
+          <div class="command-body">
+            <h3>Kéo dài pha xanh</h3>
+            <p>Chọn thời gian cộng thêm cho pha hiện tại.</p>
+            <div class="durations" role="group" aria-label="Thời gian kéo dài">
+              <button data-seconds="5">+5 <small>s</small></button
+              ><button class="selected" aria-pressed="true" data-seconds="10">+10 <small>s</small></button
+              ><button data-seconds="15">+15 <small>s</small></button>
+            </div>
+            <button id="send" class="primary"><span data-icon="bolt"></span>Gửi lệnh điều khiển</button>
+            <div class="advanced">
+              <details>
+                <summary>Kiểm thử tham số <span>⌄</span></summary>
+                <label for="raw">extra_seconds · giá trị JSON</label>
+                <div class="raw-line">
+                  <input id="raw" spellcheck="false" placeholder='Ví dụ: "10", null, 16' /><button
+                    id="validate"
+                    class="quiet"
+                  >
+                    Gửi thử
+                  </button>
+                </div>
+                <small>Để trống để thử thiếu trường.</small>
+              </details>
+              <button id="replay" class="replay" disabled>
+                <span data-icon="replay"></span>Phát lại lệnh đã áp dụng
+              </button>
+            </div>
+            <div id="result" class="result" role="status">
+              <span class="dot"></span><span>Chưa gửi lệnh trong phiên</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section id="history" class="panel history">
+        <div class="panel-head">
+          <div class="heading">
+            <span data-icon="history"></span>
+            <h2>Lịch sử yêu cầu</h2>
+          </div>
+          <span id="history-count">0 yêu cầu</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Thời điểm</th>
+                <th>Thao tác</th>
+                <th>Gateway</th>
+                <th>Thực thi</th>
+                <th>Lớp / mã lỗi</th>
+                <th>Đối chiếu</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <div id="empty">Chưa có yêu cầu trong phiên này.</div>
+      </section>
+      <footer>
+        <span class="footer-icon">╬</span> Secure MCP Gateway
+        <span class="footer-right">SUMO <em>·</em> TraCI <em>·</em> FIWARE Orion</span>
+      </footer>
+    </main>
+    <dialog id="login">
+      <form id="login-form">
+        <div class="dialog-top">
+          <span class="metric-icon mint" data-icon="key"></span
+          ><button type="button" id="close" class="quiet" aria-label="Đóng">×</button>
+        </div>
+        <h2>Kết nối phiên</h2>
+        <p>Dùng JWT do quản trị viên cấp. Gateway xác định quyền truy cập của phiên.</p>
+        <label for="token">JWT truy cập</label
+        ><input id="token" type="password" autocomplete="off" spellcheck="false" maxlength="6000" required />
+        <p id="login-error" role="alert"></p>
+        <button class="primary" id="connect">Kết nối Gateway</button>
+      </form>
+    </dialog>
+    <div id="notice" role="status"></div>
+  </body>
+</html>
